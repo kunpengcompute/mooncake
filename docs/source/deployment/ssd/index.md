@@ -8,6 +8,7 @@ storage pools. Choose the guide that matches the storage tier in your deployment
 | [SSD Offload](ssd-offload) | Configure local SSD offload, eviction, and I/O behavior. |
 | [NVMe KV Local-Disk Backend](nvme-kv) | Configure a local NVMe KV namespace for SSD offload. |
 | [NVMe-oF SSD Pool](nvmf-ssd-deployment-guide) | Configure a shared NVMe-over-Fabrics storage tier. |
+| [NoF SSD Placement Tables (中文)](nof-pt-guide.md) | Enable placement tables and verify replica placement across SSDs. |
 
 :::{toctree}
 :maxdepth: 1
@@ -16,4 +17,5 @@ storage pools. Choose the guide that matches the storage tier in your deployment
 ssd-offload
 nvme-kv
 nvmf-ssd-deployment-guide
+nof-pt-guide
 :::

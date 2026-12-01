@@ -383,6 +383,17 @@ TEST(NofHostStagingSetupTest, RejectsNonBinaryModeBeforeConnecting) {
         toInt(ErrorCode::INVALID_PARAMS));
 }
 
+#ifndef USE_NOF
+TEST(NofHostStagingSetupTest, RejectsEnabledStagingInBuildWithoutNof) {
+    EnvGuard staging_guard("MC_STORE_NOF_HOST_STAGING");
+    setenv("MC_STORE_NOF_HOST_STAGING", "1", 1);
+    RealClient client;
+    EXPECT_EQ(
+        client.setup_real("127.0.0.1:19093", "P2PHANDSHAKE", 0, 4096, "tcp"),
+        toInt(ErrorCode::INVALID_PARAMS));
+}
+#endif
+
 TEST_F(TcpLocalMemcpyAutoEnableTest,
        ZeroPoolMemoryDoesNotCreateNofStagingPool) {
     EnvGuard staging_guard("MC_STORE_NOF_HOST_STAGING");
@@ -392,7 +403,12 @@ TEST_F(TcpLocalMemcpyAutoEnableTest,
     unsetenv("MC_STORE_NOF_REPLICA_NUM");
     setenv("MC_STORE_MEMCPY", "0", 1);
 
-    for (const char* staging : {"0", "1"}) {
+#ifdef USE_NOF
+    const char* const staging_modes[] = {"0", "1"};
+#else
+    const char* const staging_modes[] = {"0"};
+#endif
+    for (const char* staging : staging_modes) {
         SCOPED_TRACE(staging);
         setenv("MC_STORE_NOF_HOST_STAGING", staging, 1);
         std::vector<char> source(128), target(128, 0);

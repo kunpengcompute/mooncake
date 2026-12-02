@@ -1079,6 +1079,13 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         LOG(ERROR) << "MC_STORE_NOF_HOST_STAGING must be 0 or 1";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+#ifndef USE_NOF
+    if (*staging_mode) {
+        LOG(ERROR) << "Mooncake was built with USE_NOF disabled. "
+                      "MC_STORE_NOF_HOST_STAGING cannot be enabled.";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+#endif
     // Only NoF device-buffer multi-buffer I/O changes; legacy setup is intact.
     nof_host_staging_ = *staging_mode;
     this->protocol = protocol;

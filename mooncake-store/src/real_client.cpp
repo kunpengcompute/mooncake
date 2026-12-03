@@ -40,6 +40,7 @@
 #include "client_buffer.h"
 #include "replica_selection.h"
 #include "batch_read_fanout.h"
+#include "nof_read_failover.h"
 #include "common.h"
 #include "config.h"
 #include "config/rpc_protocol_config.h"
@@ -519,6 +520,24 @@ inline QueryResult FilterQueryResult(const QueryResult &qr,
         qr.lease_timeout,
         include_object_checksum ? qr.object_checksum : std::nullopt,
         qr.resolved_tenant_id);
+}
+
+// Only the Ascend full-object paths opt into NoF failover. BatchGet performs
+// its normal transfer, checksum and lease checks on each alternate descriptor.
+template <typename Lookup>
+void RetryAscendNofReads(
+    Client &client, const std::vector<std::string> &keys,
+    const std::vector<QueryResult> &selected,
+    std::unordered_map<std::string, std::vector<Slice>> &slices,
+    std::vector<tl::expected<void, ErrorCode>> &results, Lookup lookup) {
+    RetryFailedNofReads(results, selected, lookup,
+                        [&](const auto &indices, const auto &queries) {
+                            std::vector<std::string> retry_keys;
+                            retry_keys.reserve(indices.size());
+                            for (auto index : indices)
+                                retry_keys.push_back(keys[index]);
+                            return client.BatchGet(retry_keys, queries, slices);
+                        });
 }
 
 // Shared object-byte range overflow check (same semantics as
@@ -7097,8 +7116,16 @@ RealClient::batch_get_into_internal(
     }
     if (!valid_operations.empty()) {
         // Execute batch transfer
-        const auto batch_get_results =
+        auto batch_get_results =
             client_->BatchGet(batch_keys, batch_query_results, batch_slices);
+        if (ascend_data_staging_ || ascend_parameter_direct_) {
+            RetryAscendNofReads(
+                *client_, batch_keys, batch_query_results, batch_slices,
+                batch_get_results, [&](size_t index) {
+                    const auto &op = valid_operations[dedup.primaries[index]];
+                    return &query_results[op.original_index].value();
+                });
+        }
 
         // Process transfer results
         for (size_t j = 0; j < batch_get_results.size(); ++j) {
@@ -8932,6 +8959,22 @@ RealClient::batch_get_into_multi_buffers_internal(
         auto batch_get_results =
             client_->BatchGet(batch_keys, batch_query_results, batch_slices,
                               prefer_alloc_in_same_node, nof_restorer);
+
+        if (!prefer_alloc_in_same_node &&
+            (ascend_parameter_direct_ || ascend_data_staging_)) {
+            RetryAscendNofReads(
+                *client_, batch_keys, batch_query_results, batch_slices,
+                batch_get_results, [&](size_t index) -> const QueryResult * {
+                    const auto &op = valid_operations[dedup.primaries[index]];
+                    // Optional device-to-host bounce buffers have their own
+                    // per-replica alignment and asynchronous restore lifetime.
+                    // LMCache direct HBM and caller DDR use the original
+                    // slices.
+                    return op.staging
+                               ? nullptr
+                               : &query_results[op.original_index].value();
+                });
+        }
 
         if (!copy_session.Finish()) {
             LOG(ERROR) << "Failed to close NoF batch read copy streams";

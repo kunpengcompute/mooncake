@@ -117,13 +117,10 @@ class MockInitiator : public NVMeoFInitiator {
 class VectorMockInitiator : public MockInitiator {
    public:
     int SubmitIOV(NofSegmentHandle* handle,
-                  const std::vector<NofBuffer>& buffers, uint64_t byte_offset,
-                  uint64_t byte_length, NofIOOp op, NofIOAdaptor* adaptor,
-                  size_t buffer_offset) override {
-        NofSglCursor cursor;
-        cursor.buffers = buffers;
-        cursor.start = buffer_offset;
-        cursor.length = byte_length;
+                  const std::shared_ptr<const NofSgl>& sgl,
+                  uint64_t byte_offset, uint64_t byte_length, NofIOOp op,
+                  NofIOAdaptor* adaptor, size_t buffer_offset) override {
+        NofSglCursor cursor(sgl, buffer_offset, byte_length);
         cursor.Reset(0);
         return SubmitVector(
             handle, byte_offset, byte_length, op, adaptor,
@@ -246,8 +243,10 @@ TEST(NofWorkerPoolTest, VectorBuffersKeepOffsetsAcrossChunks) {
         auto* seg = mock->OpenSegment("vector");
         auto state = std::make_shared<NofOperationState>();
         NofTask task(seg, nullptr, offset, size, NofIOOp::kWrite, state);
-        task.buffers = {{first.data(), first.size()},
-                        {second.data(), second.size()}};
+        const NofBuffer buffers[] = {{first.data(), first.size()},
+                                     {second.data(), second.size()}};
+        task.sgl = mock->PrepareIOV(buffers);
+        ASSERT_TRUE(task.sgl);
         pool.submitTask(std::move(task));
         state->wait_for_completion();
         ASSERT_EQ(state->get_result(), ErrorCode::OK);
@@ -270,7 +269,10 @@ TEST(NofWorkerPoolTest, VectorSubmitFailureCompletesWithoutOutstandingIO) {
     std::array<uint8_t, 8192> buffer{};
     NofTask task(mock->OpenSegment("failed-vector"), nullptr, 0, buffer.size(),
                  NofIOOp::kWrite, state);
-    task.buffers = {{buffer.data(), 4096}, {buffer.data() + 4096, 4096}};
+    const NofBuffer buffers[] = {{buffer.data(), 4096},
+                                 {buffer.data() + 4096, 4096}};
+    task.sgl = mock->PrepareIOV(buffers);
+    ASSERT_TRUE(task.sgl);
     pool.submitTask(std::move(task));
     state->wait_for_completion();
     EXPECT_EQ(state->get_result(), ErrorCode::TRANSFER_FAIL);
@@ -281,19 +283,17 @@ TEST(NofInterfaceTest, UnsupportedDeviceMemoryDoesNotRegisterHostPages) {
     std::array<uint8_t, 8> buffer{};
     EXPECT_EQ(mock.RegisterDeviceMemory(buffer.data(), buffer.size()),
               ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(
-        mock.SubmitIOV(nullptr, {{buffer.data(), 4}, {buffer.data() + 4, 4}}, 0,
-                       8, NofIOOp::kRead, nullptr),
-        -ENOTSUP);
+    const NofBuffer buffers[] = {{buffer.data(), 4}, {buffer.data() + 4, 4}};
+    EXPECT_EQ(mock.SubmitIOV(nullptr, mock.PrepareIOV(buffers), 0, 8,
+                             NofIOOp::kRead, nullptr),
+              -ENOTSUP);
 }
 
 TEST(NofSglCursorTest, ResetAndBoundedRangeCrossBufferBoundary) {
     std::array<char, 16> first{}, second{};
-    NofSglCursor cursor;
-    cursor.buffers = {{first.data(), first.size()},
-                      {second.data(), second.size()}};
-    cursor.start = 12;
-    cursor.length = 12;
+    const NofBuffer buffers[] = {{first.data(), first.size()},
+                                 {second.data(), second.size()}};
+    NofSglCursor cursor(NofSgl::Create(buffers), 12, 12);
     cursor.Reset(0);
     void* address = nullptr;
     uint32_t length = 0;
@@ -310,6 +310,44 @@ TEST(NofSglCursorTest, ResetAndBoundedRangeCrossBufferBoundary) {
     EXPECT_EQ(length, 6u);
 }
 
+TEST(NofSglCursorTest, SubIoCursorsShareLayoutAndAdvanceIndependently) {
+    std::array<char, 16> first{}, second{}, third{};
+    const NofBuffer buffers[] = {{first.data(), first.size()},
+                                 {second.data(), second.size()},
+                                 {third.data(), third.size()}};
+    auto sgl = NofSgl::Create(buffers);
+    ASSERT_TRUE(sgl);
+    std::weak_ptr<const NofSgl> layout = sgl;
+    {
+        NofSglCursor earlier(sgl, 12, 12);
+        NofSglCursor later(sgl, 24, 16);
+        sgl.reset();
+        EXPECT_FALSE(layout.expired());
+
+        earlier.Reset(4);
+        later.Reset(0);
+        void* address = nullptr;
+        uint32_t length = 0;
+        ASSERT_EQ(earlier.Next(&address, &length), 0);
+        EXPECT_EQ(address, second.data());
+        EXPECT_EQ(length, 8u);
+        ASSERT_EQ(later.Next(&address, &length), 0);
+        EXPECT_EQ(address, second.data() + 8);
+        EXPECT_EQ(length, 8u);
+        ASSERT_EQ(later.Next(&address, &length), 0);
+        EXPECT_EQ(address, third.data());
+        EXPECT_EQ(length, 8u);
+
+        earlier.Reset(12);
+        EXPECT_EQ(earlier.Next(&address, &length), -EINVAL);
+        earlier.Reset(0);
+        ASSERT_EQ(earlier.Next(&address, &length), 0);
+        EXPECT_EQ(address, first.data() + 12);
+        EXPECT_EQ(length, 4u);
+    }
+    EXPECT_TRUE(layout.expired());
+}
+
 TEST(NofSglCursorTest, HostRdmaEntriesStayInsideRegistrationPages) {
     constexpr size_t kIoBytes = 128 * 1024;
     constexpr size_t kPageTail = 32 * 1024;
@@ -322,10 +360,8 @@ TEST(NofSglCursorTest, HostRdmaEntriesStayInsideRegistrationPages) {
               nullptr);
     auto* start = static_cast<uint8_t*>(boundary) - kPageTail;
 
-    NofSglCursor cursor;
-    cursor.buffers = {{start, kIoBytes}};
-    cursor.length = kIoBytes;
-    cursor.split_at_registration_page = true;
+    const NofBuffer buffers[] = {{start, kIoBytes}};
+    NofSglCursor cursor(NofSgl::Create(buffers), 0, kIoBytes, true);
     cursor.Reset(0);
 
     void* address = nullptr;

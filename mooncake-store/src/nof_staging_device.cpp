@@ -297,8 +297,8 @@ bool CopySession::Copy(const CopySlice* slices, size_t count, bool to_host) {
         ScopedCopyStream* stream = nullptr;
 #endif
         if (device) {
-            scope.emplace(*device);
-            if (!scope->ready()) return scope->Finish(false);
+            auto& device_scope = scope.emplace(*device);
+            if (!device_scope.ready()) return device_scope.Finish(false);
 #if defined(MC_NOF_STAGING_ASCEND_RUNTIME)
             // The caller has already waited for its producer stream/event.
             // This stream orders only this object's copies, not other work.
@@ -306,12 +306,12 @@ bool CopySession::Copy(const CopySlice* slices, size_t count, bool to_host) {
             stream = impl_->Get(*device);
             if (!stream->ready()) {
                 stream->Finish();
-                return scope->Finish(false);
+                return device_scope.Finish(false);
             }
 #elif defined(MC_NOF_STAGING_CUDA_RUNTIME)
             // No producer stream/event is supplied. Wait once before the
             // batch; the caller must avoid concurrent mutation afterwards.
-            if (!Synchronize()) return scope->Finish(false);
+            if (!Synchronize()) return device_scope.Finish(false);
 #endif
         }
 

@@ -310,19 +310,20 @@ class HostRoundTripInitiator final : public RegistrationProbe {
 TEST(AscendNofHostBuffersTest, ReusesRegisteredBuffersWithoutStaging) {
     testing::InProcMaster master;
     ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    auto initiator = std::make_shared<HostRoundTripInitiator>();
     NoFSegment segment;
     segment.id = generate_uuid();
     segment.name = "mock-ssd";
     segment.base = 0;
     segment.size = 16 << 20;
     segment.te_endpoint = "mock-nof-endpoint";
+    segment.block_size = initiator->GetBlockSize(nullptr);
     ASSERT_TRUE(master.service()
                     ->MountNoFSegment(segment, generate_uuid())
                     .has_value());
 
     alignas(4096) std::array<char, 4096> source{}, destination{};
     source.fill('x');
-    auto initiator = std::make_shared<HostRoundTripInitiator>();
     initiator->source = source.data();
     initiator->destination = destination.data();
     struct FactoryReset {

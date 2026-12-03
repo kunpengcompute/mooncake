@@ -8961,9 +8961,11 @@ RealClient::batch_get_into_multi_buffers_internal(
                     const auto &op = valid_operations[dedup.primaries[index]];
                     // Optional device-to-host bounce buffers have their own
                     // per-replica alignment and asynchronous restore lifetime.
-                    // LMCache direct HBM and caller DDR use the original slices.
-                    return op.staging ? nullptr
-                                      : &query_results[op.original_index].value();
+                    // LMCache direct HBM and caller DDR use the original
+                    // slices.
+                    return op.staging
+                               ? nullptr
+                               : &query_results[op.original_index].value();
                 });
         }
 

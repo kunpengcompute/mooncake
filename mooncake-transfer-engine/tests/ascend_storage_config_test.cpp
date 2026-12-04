@@ -1,3 +1,5 @@
+#include <cerrno>
+
 #include <gtest/gtest.h>
 #include "transport/rdma_transport/ascend_storage_config.h"
 using namespace mooncake;
@@ -103,6 +105,45 @@ TEST(AscendStorageConfig, RejectRouteConflictAndBadAddress) {
     EXPECT_NE(AscendStorageConfig::ParseDevice(
                   root, 7, AscendTransferMode::DataStaging, device),
               0);
+}
+
+TEST(AscendStorageConfig, ParsesExplicitIpv6Route) {
+    auto root = Config();
+    auto &entry = root["data_plane"]["devices"]["7"];
+    entry["rdma_ip"] = "2001:db8::17";
+    entry["rdma_port"] = 255;
+    entry["gid_index"] = 0;
+
+    AscendStorageDevice device;
+    ASSERT_EQ(AscendStorageConfig::ParseDevice(
+                  root, 7, AscendTransferMode::DataStaging, device),
+              0);
+    EXPECT_EQ(device.rdma_ip, "2001:db8::17");
+    EXPECT_EQ(device.rdma_port, 255);
+    EXPECT_EQ(device.gid_index, 0);
+}
+
+TEST(AscendStorageConfig, RejectsInvalidRouteFields) {
+    const struct {
+        const char *field;
+        Json::Value value;
+    } cases[] = {{"rdma_port", "1"},   {"rdma_port", 0},
+                 {"rdma_port", 256},   {"gid_index", "0"},
+                 {"gid_index", -1},    {"rdma_device", ""},
+                 {"rdma_device", "a/b"}};
+
+    for (const auto &test : cases) {
+        SCOPED_TRACE(test.field);
+        SCOPED_TRACE(test.value.toStyledString());
+        auto root = Config();
+        root["data_plane"]["devices"]["7"][test.field] = test.value;
+        AscendStorageDevice device;
+        device.rdma_device = "previous_device";
+        EXPECT_EQ(AscendStorageConfig::ParseDevice(
+                      root, 7, AscendTransferMode::DataStaging, device),
+                  -EINVAL);
+        EXPECT_EQ(device.rdma_device, "previous_device");
+    }
 }
 
 #include "transport/rdma_transport/ascend_parameter_plane.h"

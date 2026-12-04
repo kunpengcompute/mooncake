@@ -1,11 +1,13 @@
 // client_buffer_test.cpp
 #include "client_buffer.h"
+#include "nof/dma_buffer_allocator.h"
 #include "nof/nof_runtime.h"
 #include "nof_staging_buffer.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
@@ -177,6 +179,58 @@ TEST_F(ClientBufferTest, NofStagingReturnsOriginalAllocationOnSuccessAndError) {
             nof_staging_detail::AlignAllocation(std::move(*owner), 1024, 512));
     }
     EXPECT_TRUE(allocator->allocate(65536));
+}
+
+class NofStagingCoverageDmaAllocator final : public SystemDmaAllocator {
+   public:
+    bool IsSpdkHostDma() const override { return true; }
+};
+
+TEST_F(ClientBufferTest, NofStagingCoverageAcquireAlignedBytesAndReleaseOwner) {
+    constexpr size_t pool_size = 4096;
+    const auto pool = ClientBufferAllocator::create(
+        pool_size, "tcp", false,
+        std::make_shared<NofStagingCoverageDmaAllocator>());
+    ASSERT_TRUE(pool->isSpdkHostDma());
+
+    const auto oversized =
+        AcquireNofStaging(pool, std::numeric_limits<size_t>::max(), 64);
+    ASSERT_FALSE(oversized);
+    EXPECT_EQ(oversized.error(), ErrorCode::INVALID_PARAMS);
+
+    {
+        auto staging = AcquireNofStaging(pool, 65, 512);
+        ASSERT_TRUE(staging);
+        ASSERT_NE(staging->data, nullptr);
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(staging->data) % 512, 0u);
+        EXPECT_EQ(staging->logical_size, 65u);
+        EXPECT_GE(staging->owner.size(), 65u);
+        std::memset(staging->data, 0x3f, staging->logical_size);
+
+        const auto exhausted = AcquireNofStaging(pool, pool_size, 1);
+        ASSERT_FALSE(exhausted);
+        EXPECT_EQ(exhausted.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+    EXPECT_TRUE(AcquireNofStaging(pool, pool_size, 1));
+}
+
+TEST_F(ClientBufferTest, NofStagingCoverageAllocatesLogicalReadSlice) {
+    constexpr size_t object_size = 65;
+    NoFDescriptor nof{};
+    nof.buffer_descriptor.size_ = 4096;
+    nof.object_size = object_size;
+    nof.block_size = 4096;
+    Replica::Descriptor replica;
+    replica.descriptor_variant = nof;
+    replica.status = ReplicaStatus::COMPLETE;
+
+    std::array<char, object_size> data{};
+    std::vector<Slice> slices;
+    EXPECT_EQ(calculate_total_size(replica), object_size);
+    ASSERT_EQ(allocateSlices(slices, replica, data.data()), 0);
+    ASSERT_EQ(slices.size(), 1u);
+    EXPECT_EQ(slices[0].ptr, data.data());
+    EXPECT_EQ(slices[0].size, object_size);
 }
 
 // Test multiple allocations

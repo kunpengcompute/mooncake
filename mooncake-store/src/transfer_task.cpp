@@ -742,9 +742,9 @@ void NofWorkerPool::workerThread(int work_idx) {
                         sub_task->payload_byte_length = submit_bytes;
 
                         int ret;
-                        if (!task->buffers.empty()) {
+                        if (task->sgl) {
                             ret = initiator_->SubmitIOV(
-                                task->seg_handle, task->buffers, submit_off,
+                                task->seg_handle, task->sgl, submit_off,
                                 submit_bytes, task->op, &sub_task->adaptor,
                                 sent_bytes);
                         } else if (!task->slices.empty()) {
@@ -766,15 +766,16 @@ void NofWorkerPool::workerThread(int work_idx) {
                                 }
                             }
 #endif
-                            LOG(ERROR) << "work " << work_idx << ", seg "
-                                       << task->seg_handle << " submit io fail"
-                                       << ", rc=" << ret << ", op="
-                                       << (task->op == NofIOOp::kWrite ? "write"
-                                                                       : "read")
-                                       << ", ssd_offset=" << submit_off
-                                       << ", bytes=" << submit_bytes
-                                       << ", block_size=" << block_size
-                                       << ", slices=" << task->buffers.size();
+                            LOG(ERROR)
+                                << "work " << work_idx << ", seg "
+                                << task->seg_handle << " submit io fail"
+                                << ", rc=" << ret << ", op="
+                                << (task->op == NofIOOp::kWrite ? "write"
+                                                                : "read")
+                                << ", ssd_offset=" << submit_off
+                                << ", bytes=" << submit_bytes
+                                << ", block_size=" << block_size << ", slices="
+                                << (task->sgl ? task->sgl->BufferCount() : 0);
                             if (task->error_detail.empty()) {
                                 task->error_detail =
                                     "NoF I/O submission failed, rc=" +
@@ -2428,9 +2429,17 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
         (op_code == TransferRequest::READ) ? NofIOOp::kRead : NofIOOp::kWrite;
     auto state = std::make_shared<NofOperationState>();
     NofTask task(seg_handle, ptr, handle.buffer_address_, size, op, state);
-    if (slices)
+    if (slices) {
+        std::vector<NofBuffer> buffers;
+        buffers.reserve(slices->size());
         for (const auto& slice : *slices)
-            task.buffers.push_back({slice.ptr, slice.size});
+            buffers.push_back({slice.ptr, slice.size});
+        task.sgl = nof_initiator_->PrepareIOV(buffers);
+        if (!task.sgl || task.sgl->ByteLength() < size) {
+            LOG(ERROR) << "Invalid NoF buffer layout for " << size << " bytes";
+            return std::nullopt;
+        }
+    }
     task.metric = nof_metric_;
     nof_pool_->submitTask(std::move(task));
 

@@ -83,6 +83,8 @@ std::shared_ptr<ibv_pd> RetainSpdkPd(ibv_pd* pd) {
 #endif
 
 struct VectorIo : NofSglCursor {
+    using NofSglCursor::NofSglCursor;
+
     NofIOAdaptor adaptor{};
     spdk_nvme_ns_cmd_ext_io_opts opts{};
     spdk_nvme_cpl completion{};
@@ -755,10 +757,11 @@ class SpdkInitiator::Impl {
         }
 
 #ifdef USE_SPDK_NPU_UB
-        if (AscendParameterPlane::GetInstance().Contains(buffer, byte_length))
-            return SubmitIOV(handle,
-                             {{buffer, static_cast<size_t>(byte_length)}},
+        if (AscendParameterPlane::GetInstance().Contains(buffer, byte_length)) {
+            const NofBuffer range{buffer, static_cast<size_t>(byte_length)};
+            return SubmitIOV(handle, NofSgl::Create({&range, 1}, true),
                              byte_offset, byte_length, op, adaptor, 0);
+        }
 #endif
         const uint64_t lba = byte_offset / block_size;
         const uint32_t lba_count =
@@ -782,9 +785,9 @@ class SpdkInitiator::Impl {
                     << ", bytes=" << byte_length
                     << ", first_segment_bytes=" << page_remaining;
             }
-            return SubmitIOV(handle,
-                             {{buffer, static_cast<size_t>(byte_length)}},
-                             byte_offset, byte_length, op, adaptor, 0);
+            const NofBuffer range{buffer, static_cast<size_t>(byte_length)};
+            return SubmitIOV(handle, NofSgl::Create({&range, 1}), byte_offset,
+                             byte_length, op, adaptor, 0);
         }
         const int rc = op == NofIOOp::kRead
                            ? spdk_nvme_ns_cmd_read(
@@ -869,7 +872,7 @@ class SpdkInitiator::Impl {
                 NoFDebugConfig::IsEnabledAtFirstUse()) {
                 LOG_FIRST_N(INFO, 4)
                     << "NoF HBM read completed: qpair=" << handle->qpair
-                    << ", bytes=" << io->length;
+                    << ", bytes=" << io->ByteLength();
             }
             IOCompleteTrampoline(&io->adaptor, &io->completion);
         }
@@ -1140,11 +1143,27 @@ class SpdkInitiator::Impl {
 #endif
     }
 
+    std::shared_ptr<const NofSgl> PrepareIOV(
+        std::span<const NofBuffer> buffers) {
+        bool device = false;
+#ifdef USE_SPDK_NPU_UB
+        if (!buffers.empty()) {
+            auto& plane = AscendParameterPlane::GetInstance();
+            device = plane.Contains(buffers.front().data, buffers.front().size);
+            for (const auto& buffer : buffers.subspan(1)) {
+                if (plane.Contains(buffer.data, buffer.size) != device)
+                    return nullptr;
+            }
+        }
+#endif
+        return NofSgl::Create(buffers, device);
+    }
+
     int SubmitIOV(NofSegmentHandle* handle,
-                  const std::vector<NofBuffer>& buffers, uint64_t byte_offset,
-                  uint64_t byte_length, NofIOOp op, NofIOAdaptor* adaptor,
-                  size_t buffer_offset) {
-        if (!handle || !handle->ns || !handle->qpair || !adaptor ||
+                  const std::shared_ptr<const NofSgl>& sgl,
+                  uint64_t byte_offset, uint64_t byte_length, NofIOOp op,
+                  NofIOAdaptor* adaptor, size_t buffer_offset) {
+        if (!handle || !handle->ns || !handle->qpair || !sgl || !adaptor ||
             !adaptor->cb || !byte_length ||
             (op != NofIOOp::kRead && op != NofIOOp::kWrite))
             return -EINVAL;
@@ -1154,29 +1173,13 @@ class SpdkInitiator::Impl {
             byte_offset % block_size || byte_length % block_size ||
             byte_length / block_size > UINT32_MAX)
             return -EINVAL;
-        size_t total = 0;
-        bool device = false, host = false;
-        for (const auto& buffer : buffers) {
-            if (!buffer.data || !buffer.size || buffer.size > SIZE_MAX - total)
-                return -EINVAL;
-            total += buffer.size;
-#ifdef USE_SPDK_NPU_UB
-            if (AscendParameterPlane::GetInstance().Contains(buffer.data,
-                                                             buffer.size))
-                device = true;
-            else
-#endif
-                host = true;
-        }
-        if (buffer_offset > total || byte_length > total - buffer_offset ||
-            (device && host))
+        if (buffer_offset > sgl->ByteLength() ||
+            byte_length > sgl->ByteLength() - buffer_offset)
             return -EINVAL;
-        auto io = std::unique_ptr<VectorIo>(new (std::nothrow) VectorIo);
+        const bool device = sgl->IsDeviceMemory();
+        auto io = std::unique_ptr<VectorIo>(new (std::nothrow) VectorIo(
+            sgl, buffer_offset, byte_length, handle->is_rdma && !device));
         if (!io) return -ENOMEM;
-        io->buffers = buffers;
-        io->start = buffer_offset;
-        io->length = byte_length;
-        io->split_at_registration_page = handle->is_rdma && host;
         io->adaptor = *adaptor;
         io->opts.size = sizeof(io->opts);
 #ifdef USE_SPDK_NPU_UB
@@ -1205,7 +1208,8 @@ class SpdkInitiator::Impl {
                       request, ResetVector, NextVector, &request->opts);
         if (rc != 0) {
             LogSubmitError(handle, op, device ? "hbm-sgl" : "host-sgl",
-                           buffers.front().data, byte_offset, byte_length, rc);
+                           sgl->FirstBuffer().data, byte_offset, byte_length,
+                           rc);
         }
         if (rc == -EFAULT) return 0;
         if (rc != 0) handle->vector_ios.erase(entry);
@@ -1663,13 +1667,18 @@ int SpdkInitiator::AcquirePadding(size_t size, bool for_write, void** ptr,
     return impl_->AcquirePadding(size, for_write, ptr, owner);
 }
 
+std::shared_ptr<const NofSgl> SpdkInitiator::PrepareIOV(
+    std::span<const NofBuffer> buffers) {
+    return impl_->PrepareIOV(buffers);
+}
+
 int SpdkInitiator::SubmitIOV(NofSegmentHandle* handle,
-                             const std::vector<NofBuffer>& buffers,
+                             const std::shared_ptr<const NofSgl>& sgl,
                              uint64_t byte_offset, uint64_t byte_length,
                              NofIOOp op, NofIOAdaptor* adaptor,
                              size_t buffer_offset) {
-    return impl_->SubmitIOV(handle, buffers, byte_offset, byte_length, op,
-                            adaptor, buffer_offset);
+    return impl_->SubmitIOV(handle, sgl, byte_offset, byte_length, op, adaptor,
+                            buffer_offset);
 }
 ErrorCode SpdkInitiator::RegisterDeviceMemory(void* ptr, size_t size) {
     return impl_->RegisterDeviceMemory(ptr, size);

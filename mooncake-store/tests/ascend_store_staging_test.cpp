@@ -1,3 +1,4 @@
+#include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
@@ -176,6 +177,21 @@ TEST(AscendStoreSetupDeathTest, RejectsMalformedRouteBeforeConnecting) {
         ::testing::ExitedWithCode(0), "Cannot read Mooncake config");
 }
 
+TEST(AscendStoreSetupDeathTest, RejectsInvalidNoFStagingFlagBeforeConnecting) {
+    EXPECT_EXIT(
+        {
+            if (setenv("MC_STORE_NOF_HOST_STAGING", "invalid", 1) != 0)
+                std::exit(1);
+            auto client = RealClient::create();
+            const int result = client->setup_real(
+                "127.0.0.1", "P2PHANDSHAKE", 0, 0, "tcp", "", "127.0.0.1:1");
+            client.reset();
+            std::exit(result == static_cast<int>(ErrorCode::INVALID_PARAMS) ? 0
+                                                                           : 1);
+        },
+        ::testing::ExitedWithCode(0), "MC_STORE_NOF_HOST_STAGING must be 0 or 1");
+}
+
 TEST(AscendStoreSetupDeathTest, FailedNoFPoolCleanupRetainsAllocation) {
     // The production contract retains this mapping until process exit.
     EXPECT_EXIT(
@@ -306,6 +322,25 @@ TEST_F(AscendStoreStagingTest, FailedReadCopyReleasesStagingBuffer) {
                                destination.size()),
               static_cast<int64_t>(source.size()));
     EXPECT_EQ(source, destination);
+}
+
+TEST_F(AscendStoreStagingTest, MemcpyWorkerReportsAcceleratorCopyFailure) {
+    MemcpyWorkerPool pool;
+    const auto copy = [&] {
+        auto state = std::make_shared<MemcpyOperationState>();
+        pool.submitTask(MemcpyTask(
+            {{destination.data(), source.data(), source.size()}}, state));
+        state->wait_for_completion();
+        return state->get_result();
+    };
+
+    fake.fail = true;
+    EXPECT_EQ(copy(), ErrorCode::TRANSFER_FAIL);
+    EXPECT_TRUE(std::all_of(destination.begin(), destination.end(),
+                            [](char byte) { return byte == 0; }));
+    fake.fail = false;
+    ASSERT_EQ(copy(), ErrorCode::OK);
+    EXPECT_EQ(destination, source);
 }
 
 TEST_F(AscendStoreStagingTest, SingleBufferWritesAndUpsertUseStaging) {
@@ -836,7 +871,7 @@ class HostRoundTripInitiator final : public RegistrationProbe {
         if (op == NofIOOp::kWrite && buffer == source) {
             std::memcpy(storage.data(), buffer, bytes);
         } else if (op == NofIOOp::kRead && buffer == destination) {
-            if (fail_read) return -EIO;
+            if (fail_read) return -ENOMEM;
             std::memcpy(buffer, storage.data(), bytes);
         } else {
             return -EINVAL;
@@ -1017,7 +1052,7 @@ TEST(AscendNofHostBuffersTest, NonSglBackendRequiresContiguousHostSlices) {
     EXPECT_EQ(initiator->vector_writes, 0);
 }
 
-TEST(AscendNofHostBuffersTest, ReusesRegisteredBuffersWithoutStaging) {
+void CheckNoFHostBufferRoundTrip() {
     testing::InProcMaster master;
     ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
     NoFSegment segment;
@@ -1083,6 +1118,25 @@ TEST(AscendNofHostBuffersTest, ReusesRegisteredBuffersWithoutStaging) {
               0);
     EXPECT_EQ(client->tearDownAll(), 0);
 }
+
+TEST(AscendNofHostBuffersTest, ReusesRegisteredBuffersWithoutStaging) {
+    CheckNoFHostBufferRoundTrip();
+}
+
+#if GTEST_HAS_DEATH_TEST
+TEST(AscendNofHostBuffersDeathTest, DebugModeReportsCompletedHostRead) {
+    EXPECT_EXIT(
+        {
+            if (setenv("MC_NOF_DEBUG", "1", 1) != 0 ||
+                setenv("MC_STORE_NOF_HOST_STAGING", "0", 1) != 0)
+                std::exit(1);
+            FLAGS_logtostderr = true;
+            CheckNoFHostBufferRoundTrip();
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0), "NoF host read completed");
+}
+#endif
 #endif
 }  // namespace
 }  // namespace mooncake

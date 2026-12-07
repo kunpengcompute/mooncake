@@ -658,13 +658,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT USE_ASCEND_NDR)
   add_executable(
     ascend_parameter_plane_mock_test
     ascend_parameter_plane_mock_test.cpp
-    ../src/transport/rdma_transport/ascend_parameter_plane.cpp)
+    ascend_mock_sysfs.cpp
+    ../src/transport/rdma_transport/ascend_parameter_plane.cpp
+    ../src/transport/rdma_transport/ascend_storage_config.cpp)
   target_include_directories(ascend_parameter_plane_mock_test BEFORE
                              PRIVATE ../tent/tests/mock_acl)
   target_compile_definitions(ascend_parameter_plane_mock_test
                              PRIVATE USE_ASCEND_NDR)
   target_link_libraries(ascend_parameter_plane_mock_test
-                        PRIVATE transfer_engine gtest_main ibverbs)
+                        PRIVATE transfer_engine gtest_main ibverbs ${CMAKE_DL_LIBS})
+  set_target_properties(ascend_parameter_plane_mock_test PROPERTIES ENABLE_EXPORTS ON)
   target_link_options(
     ascend_parameter_plane_mock_test PRIVATE -Wl,--wrap=ibv_query_device
     -Wl,--wrap=ibv_reg_mr -Wl,--wrap=ibv_reg_mr_iova2 -Wl,--wrap=ibv_dereg_mr)

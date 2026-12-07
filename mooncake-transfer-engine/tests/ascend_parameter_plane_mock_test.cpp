@@ -3,8 +3,11 @@
 #include <atomic>
 #include <array>
 #include <cerrno>
+#include <cstdlib>
 #include <thread>
+#include <unistd.h>
 #include <vector>
+#include "ascend_mock_sysfs.h"
 #include "config.h"
 #include "error.h"
 #include "rdma_test_peers.h"
@@ -24,7 +27,23 @@ bool fail_unregister_ub = false;
 bool fail_pointer_query = false;
 bool host_pointer = false;
 int pointer_device = 7;
+int32_t logical_device = 7;
+int32_t physical_device = 17;
+bool fail_logical_query = false;
+bool fail_physical_query = false;
 }  // namespace
+
+extern "C" aclError aclrtGetDevice(int32_t* id) {
+    *id = logical_device;
+    return fail_logical_query ? static_cast<aclError>(1) : ACL_SUCCESS;
+}
+
+extern "C" aclError aclrtGetPhyDevIdByLogicDevId(int32_t logical, int32_t* id) {
+    *id = physical_device;
+    return fail_physical_query || logical != logical_device
+               ? static_cast<aclError>(1)
+               : ACL_SUCCESS;
+}
 
 extern "C" aclError aclrtPointerGetAttributes(const void*,
                                               aclrtPtrAttributes* attr) {
@@ -87,6 +106,152 @@ class AscendParameterPlaneTestPeer {
     }
 };
 namespace {
+#if GTEST_HAS_DEATH_TEST
+void SetMockRouteConfig(const char* devices) {
+    char path[] = "/tmp/mooncake-mock-route-XXXXXX";
+    const int fd = mkstemp(path);
+    if (fd < 0 || unlink(path) != 0) std::exit(1);
+    const std::string config =
+        R"({"protocol":"rdma","ascend_transfer":{"mode":"parameter_direct"},)"
+        R"("parameter_plane":{"schema_version":1,"network":"rdma",)"
+        R"("memory_registration":"ub","devices":)" +
+        std::string(devices) + "}}";
+    if (write(fd, config.data(), config.size()) !=
+        static_cast<ssize_t>(config.size()))
+        std::exit(1);
+    const auto location = "/proc/self/fd/" + std::to_string(fd);
+    if (setenv("MOONCAKE_CONFIG_PATH", location.c_str(), 1) != 0) std::exit(1);
+}
+
+[[noreturn]] void CheckMockRouteInitialization(const char* devices,
+                                               int expected) {
+    SetMockRouteConfig(devices);
+    auto& routing = AscendStorageConfig::GetInstance();
+    const int result = routing.InitializeFromEnvironment();
+    std::exit(result == expected && !routing.HasRoute() ? 0 : 1);
+}
+
+TEST(AscendMockRouteDeathTest, RejectsUnavailableLogicalAndPhysicalDevices) {
+    EXPECT_EXIT(
+        {
+            fail_logical_query = true;
+            CheckMockRouteInitialization("{}", -ENODEV);
+        },
+        testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(
+        {
+            fail_physical_query = true;
+            CheckMockRouteInitialization("{}", -ENODEV);
+        },
+        testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(
+        {
+            physical_device = -1;
+            CheckMockRouteInitialization("{}", -ENODEV);
+        },
+        testing::ExitedWithCode(0), "");
+}
+
+TEST(AscendMockRouteDeathTest, LooksUpPhysicalDeviceAndRejectsMissingRnic) {
+    constexpr auto logical_only =
+        R"({"7":{"rdma_device":"mooncake-test-nonexistent-rnic","rdma_ip":"192.0.2.17"}})";
+    EXPECT_EXIT(CheckMockRouteInitialization(logical_only, -EINVAL),
+                testing::ExitedWithCode(0), "");
+    constexpr auto missing_rnic =
+        R"({"17":{"rdma_device":"mooncake-test-nonexistent-rnic","rdma_ip":"192.0.2.17"}})";
+    EXPECT_EXIT(CheckMockRouteInitialization(missing_rnic, -ENODEV),
+                testing::ExitedWithCode(0), "Configured RDMA device does not exist");
+}
+
+TEST(AscendMockRouteDeathTest, ParameterPlaneCachesRoutingFailure) {
+    EXPECT_EXIT(
+        {
+            SetMockRouteConfig("{}");
+            fail_logical_query = true;
+            auto& plane = AscendParameterPlane::GetInstance();
+            const int first = plane.InitializeFromEnvironment();
+            fail_logical_query = false;
+            const int retry = plane.InitializeFromEnvironment();
+            std::exit(first == -ENODEV && retry == first && !plane.IsEnabled()
+                          ? 0
+                          : 1);
+        },
+        testing::ExitedWithCode(0), "");
+}
+
+enum class RouteCandidates { SingleIpv4, ExplicitIpv6, Missing, Ambiguous,
+                             TransportBind };
+
+bool CheckSyntheticRoute(RouteCandidates scenario) {
+    test_support::MockRnicTree tree;
+    if (tree.root.empty() || !tree.AddGid(2, 3, "::ffff:192.0.2.17\n") ||
+        !tree.AddGid(2, 4, "not-a-gid\n") ||
+        !tree.AddGid(3, 3, "::ffff:192.0.2.17\n") ||
+        !tree.Write("3/state", "1: DOWN\n") ||
+        !tree.Write("invalid/state", "4: ACTIVE\n") ||
+        !tree.Write("2/gid_attrs/ndevs/invalid", "mock-netdev\n"))
+        return false;
+
+    const bool check_transport = scenario == RouteCandidates::TransportBind;
+    const bool ipv6 = scenario == RouteCandidates::ExplicitIpv6 || check_transport;
+    const bool missing = scenario == RouteCandidates::Missing;
+    const bool ambiguous = scenario == RouteCandidates::Ambiguous;
+    if (ipv6 && !tree.AddGid(2, 7, "2001:db8::17\n")) return false;
+    if (ambiguous && !tree.AddGid(2, 8, "::ffff:192.0.2.17\n")) return false;
+    if (missing && !tree.Write("2/gids/3", "::ffff:192.0.2.99\n")) return false;
+
+    const char* devices = ipv6
+        ? R"({"17":{"rdma_device":"mock-rnic","rdma_ip":"2001:db8::17","rdma_port":2,"gid_index":7}})"
+        : R"({"17":{"rdma_device":"mock-rnic","rdma_ip":"192.0.2.17"}})";
+    SetMockRouteConfig(devices);
+    test_support::RedirectAscendSysfs(tree.root.c_str());
+    auto& routing = AscendStorageConfig::GetInstance();
+    const int result = routing.InitializeFromEnvironment();
+    if (missing || ambiguous)
+        return result == (missing ? -ENOENT : -EEXIST) && !routing.HasRoute();
+    const auto& device = routing.Device();
+    if (result != 0 || routing.Mode() != AscendTransferMode::ParameterDirect ||
+        device.logical_device_id != 7 || device.physical_device_id != 17 ||
+        device.rdma_device != "mock-rnic" || device.rdma_port != 2 ||
+        device.gid_index != (ipv6 ? 7 : 3) ||
+        AscendParameterPlane::GetInstance().InitializeFromEnvironment() != 0 ||
+        !AscendParameterPlane::GetInstance().IsEnabled())
+        return false;
+    if (!check_transport) return true;
+
+    if (setenv("MC_RDMA_BIND_ADDRESS", "192.0.2.99", 1) != 0) return false;
+    auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+    auto topology = std::make_shared<Topology>();
+    std::string label = "127.0.0.1:12345";
+    RdmaTransport transport;
+    const int install = transport.install(label, metadata, topology);
+    return install == ERR_DEVICE_NOT_FOUND &&
+           RdmaTransportTestPeer::rdmaServerName(transport) == "[2001:db8::17]:12345";
+}
+
+TEST(AscendMockRouteDeathTest, SelectsUniqueIpv4MappedGid) {
+    EXPECT_EXIT(std::exit(CheckSyntheticRoute(RouteCandidates::SingleIpv4) ? 0 : 1),
+                testing::ExitedWithCode(0), "");
+}
+
+TEST(AscendMockRouteDeathTest, HonorsExplicitIpv6PortAndGid) {
+    EXPECT_EXIT(std::exit(CheckSyntheticRoute(RouteCandidates::ExplicitIpv6) ? 0 : 1),
+                testing::ExitedWithCode(0), "");
+}
+
+TEST(AscendMockRouteDeathTest, RdmaTransportPrefersRouteAddressOverBindOverride) {
+    EXPECT_EXIT(std::exit(CheckSyntheticRoute(RouteCandidates::TransportBind) ? 0 : 1),
+                testing::ExitedWithCode(0), "");
+}
+
+TEST(AscendMockRouteDeathTest, RejectsMissingAndAmbiguousGids) {
+    EXPECT_EXIT(std::exit(CheckSyntheticRoute(RouteCandidates::Missing) ? 0 : 1),
+                testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(std::exit(CheckSyntheticRoute(RouteCandidates::Ambiguous) ? 0 : 1),
+                testing::ExitedWithCode(0), "");
+}
+#endif
+
 class AscendRegistrationTest : public testing::Test {
    protected:
     void SetUp() override {

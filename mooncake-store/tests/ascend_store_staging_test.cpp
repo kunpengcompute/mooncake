@@ -195,6 +195,40 @@ TEST_F(AscendStoreStagingTest,
         {"retry"}, {{source.data()}}, {{8192}});
     EXPECT_EQ(success, std::vector<int>{0});
 }
+TEST_F(AscendStoreStagingTest, FailedReadCopyReleasesStagingBuffer) {
+    ASSERT_EQ(sender->batch_put_from_multi_buffers(
+                  {"read-copy"}, {{source.data()}}, {{source.size()}}),
+              std::vector<int>{0});
+
+    fake.fail = true;
+    EXPECT_EQ(sender->batch_get_into_multi_buffers(
+                  {"read-copy"}, {{destination.data()}},
+                  {{destination.size()}}, false),
+              std::vector<int>{static_cast<int>(ErrorCode::TRANSFER_FAIL)});
+    EXPECT_TRUE(AscendStoreTestPeer::PoolIsFree(*sender));
+
+    fake.fail = false;
+    EXPECT_EQ(sender->get_into("read-copy", destination.data(),
+                               destination.size()),
+              static_cast<int64_t>(source.size()));
+    EXPECT_EQ(source, destination);
+}
+
+TEST_F(AscendStoreStagingTest, RejectsInvalidAndOverlappingRegistrations) {
+    const auto invalid = static_cast<int>(ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(sender->register_buffer(nullptr, source.size()), invalid);
+    EXPECT_EQ(sender->register_buffer(source.data(), 0), invalid);
+    EXPECT_EQ(sender->register_buffer(source.data(), source.size() - 1),
+              invalid);
+    EXPECT_EQ(sender->register_buffer(source.data() + 1, source.size() - 1),
+              invalid);
+    EXPECT_EQ(sender->register_buffer(source.data(), SIZE_MAX), invalid);
+
+    EXPECT_EQ(sender->batch_put_from_multi_buffers(
+                  {"original-range"}, {{source.data()}}, {{source.size()}}),
+              std::vector<int>{0});
+}
+
 TEST_F(AscendStoreStagingTest, UnregisterWaitsForActiveWrite) {
     std::promise<void> entered, release;
     fake.copy_release = release.get_future().share();

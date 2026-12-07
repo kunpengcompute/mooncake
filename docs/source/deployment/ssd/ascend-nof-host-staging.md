@@ -4,10 +4,10 @@ Mooncake stages KV cache blocks in host memory when vLLM transfers them between 
 
 ## Prerequisites
 
-- **Inference node.** Use one Atlas 800 A3 with 16 NPUs (64 GB each) visible to vLLM. Configure CANN, ADXL, HCCL and RDMA, install the Mooncake build dependencies, and make the quantized `GLM-5.1-w8a8` weights available locally. This guide uses vLLM v0.23.0 and vLLM-Ascend v0.23.0. [GLM-5.1 deployment requirements](https://github.com/vllm-project/vllm-ascend/blob/v0.23.0/docs/source/tutorials/models/GLM5.md)
+- **Inference node.** Use one Atlas 800 A3 with 16 NPUs (64 GB each) visible to vLLM. Configure CANN, ADXL, HCCL and RDMA, install the Mooncake build dependencies, and make your model weights available locally. This guide uses the quantized `GLM-5.1-w8a8` model as an example with vLLM v0.23.0 and vLLM-Ascend v0.23.0. You can use another supported model by updating the weights path, model-specific launch options, and model name in the example commands and requests.
 - **Storage node.** Use an RDMA-enabled SPDK build that includes `nvmf_tgt` and `scripts/rpc.py`. Reserve a dedicated NVMe namespace whose contents can be overwritten. Its controller must be bound to an SPDK-compatible driver. Mooncake writes to the namespace starting at offset zero.
 - **Both nodes.** Configure hugepages and RDMA device permissions. The inference node needs enough free hugepage memory for the staging pool and SPDK. It also needs the SPDK and DPDK development headers and libraries, plus an ISA-L static library built with position-independent code. The examples use SPDK v23.01.1.
-- **Network and shells.** Use an isolated test network. The inference node must be able to reach the storage node's RDMA IPv4 address on port `4420` and use key-based SSH to run SPDK RPC commands there. Keep one Bash shell open on each node. Both need `jq`. The inference node also needs `curl`, and the storage node needs `watch`. Activate the vLLM Python environment and load the CANN environment in the inference shell.
+- **Network and shells.** Use an isolated test network. The inference node must be able to reach the storage node's RDMA IPv4 address on port `4420` and use key-based SSH to run SPDK RPC commands there. Keep one Bash shell open on each node. Both need `jq`. The inference node also needs `curl`, `pkg-config` and the Python package `paramiko` for SSH registration, and the storage node needs `watch`. Activate the vLLM Python environment and load the CANN environment in the inference shell.
 
 ## Build Mooncake on the inference node
 
@@ -19,69 +19,46 @@ git clone --recurse-submodules -- "$MOONCAKE_REPO_URL" mooncake
 cd mooncake
 ```
 
-### Use an existing SPDK build
+### Select the SPDK build
 
-Enter the absolute path to the root of the compiled SPDK source tree on the inference node. The next five assignments use the SPDK v23.01.1 directory layout. If you prepared the dependencies with Mooncake's `dependencies.sh --with-spdk`, use `extern/spdk` in that Mooncake checkout. [SPDK's DPDK build configuration](https://github.com/spdk/spdk/blob/v23.01.1/dpdkbuild/Makefile)
+For a compiled SPDK source tree, enter its absolute path on the inference node. CMake reads the RDMA configuration and the pkg-config files under `build/lib/pkgconfig`. If you used Mooncake's `dependencies.sh --with-spdk`, the source tree is `$PWD/extern/spdk`.
 
 ```bash
 read -r -p 'Absolute path to the compiled SPDK source tree: ' SPDK_ROOT
-SPDK_INC="$SPDK_ROOT/include"
-SPDK_LIB="$SPDK_ROOT/build/lib"
-DPDK_INC="$SPDK_ROOT/dpdk/build/include"
-DPDK_LIB="$SPDK_ROOT/dpdk/build/lib"
-ISAL_LIB="$SPDK_ROOT/isa-l/.libs"
+SPDK_CMAKE_ARG="-DSPDK_ROOT_DIR=$SPDK_ROOT"
 ```
 
-| Variable | Files to look for | Path relative to SPDK_ROOT |
-| --- | --- | --- |
-| SPDK_INC | spdk/env.h | include |
-| SPDK_LIB | libspdk_nvme.a | build/lib |
-| DPDK_INC | rte_config.h and the generated rte_build_config.h from the DPDK build used by SPDK | dpdk/build/include |
-| DPDK_LIB | librte_eal.a from the same DPDK build | dpdk/build/lib |
-| ISAL_LIB | libisal.a built with -fPIC | isa-l/.libs |
-
-If your directories match the table, continue to **Build and install the Mooncake package**.
-
-### Use system development packages or a custom installation
-
-If all dependencies come from development packages, start here. Locate the headers and static libraries with `find`. Add any custom installation prefixes to the search. If a dependency is installed only as a shared library (`.so`), obtain the matching static archive from a development package or an existing build.
+For an installed SPDK development package, use the following alternative. Enter the directory containing `spdk_nvme.pc`. If DPDK is installed in a custom prefix, add the directory containing its matching `.pc` files to `PKG_CONFIG_PATH`.
 
 ```bash
-find /usr /opt "$PWD" \( -type f -o -type l \) \
-  \( -path '*/spdk/env.h' -o -name libspdk_nvme.a \
-     -o -name rte_config.h -o -name rte_build_config.h \
-     -o -name librte_eal.a -o -name libisal.a \) -print
+find /usr /opt -name spdk_nvme.pc -print
+read -r -p 'Absolute path to the SPDK pkg-config directory: ' SPDK_PC_DIR
+SPDK_CMAKE_ARG="-DSPDK_PKG_CONFIG_DIR=$SPDK_PC_DIR"
 ```
 
-Replace the example paths below with the directories you found. Set `SPDK_INC` to the directory containing the `spdk/` subdirectory with `env.h`. For the other variables, use the directory containing the corresponding files in the table. For a mixed installation, set the source-tree paths first, then override only the variables for dependencies installed elsewhere.
+### Build and install Mooncake
 
-```bash
-SPDK_INC="/usr/local/include"
-SPDK_LIB="/usr/local/lib"
-DPDK_INC="/usr/include/dpdk"
-DPDK_LIB="/usr/lib64"
-ISAL_LIB="/usr/lib64"
-```
-
-### Build and install the Mooncake package
-
-Build the Mooncake master and Python bindings in the same shell where you set the paths. `USE_ASCEND_DIRECT` enables Ascend device access. `USE_NOF` builds the SPDK initiator and the NoF registration API.
-
-```bash
-python -m pip install '.[administration]' \
-  -Ccmake.define.USE_ASCEND_DIRECT=ON -Ccmake.define.USE_NOF=ON \
-  -Ccmake.define.SPDK_INCLUDE_DIR="$SPDK_INC" -Ccmake.define.SPDK_LIB_DIR="$SPDK_LIB" \
-  -Ccmake.define.DPDK_INCLUDE_DIR="$DPDK_INC" -Ccmake.define.DPDK_LIB_DIR="$DPDK_LIB" \
-  -Ccmake.define.SPDK_ISA_L_LIB_DIR="$ISAL_LIB"
-```
-
-Put the newly installed package and its shared libraries first in the search paths while retaining the CANN paths. The last command imports the NoF registration API and prints the path of the Mooncake package that Python loaded.
+Follow the [Build Guide](../../getting_started/build.md) from the Mooncake source root in the active vLLM Python environment. Put its package directory first so CMake installs the Python bindings there. The commands install the native binaries and libraries under `$PWD/install`. `USE_ASCEND_DIRECT` enables Ascend device access, and `USE_NOF` enables the SPDK initiator and NoF registration API.
 
 ```bash
 SITE=$(python -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
 export PYTHONPATH="$SITE${PYTHONPATH:+:$PYTHONPATH}"
-export LD_LIBRARY_PATH="$SITE/mooncake${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-python -c 'from mooncake.store import MooncakeDistributedNoFRegister; import mooncake; print(mooncake.__file__)'
+MOONCAKE_PREFIX="$PWD/install"
+mkdir -p build-a3
+cd build-a3
+cmake -G "Unix Makefiles" .. \
+  -DCMAKE_INSTALL_PREFIX="$MOONCAKE_PREFIX" -DPython3_EXECUTABLE="$(command -v python)" \
+  -DUSE_ASCEND_DIRECT=ON -DUSE_NOF=ON "$SPDK_CMAKE_ARG" \
+  -DBUILD_UNIT_TESTS=OFF -DBUILD_BENCHMARK=OFF -DWITH_STORE_RUST=OFF
+make -j32
+make install
+```
+
+Load the installed Mooncake libraries before other versions, retain the CANN library paths and verify the native Store binding used by vLLM.
+
+```bash
+export LD_LIBRARY_PATH="$MOONCAKE_PREFIX/lib:$SITE/mooncake${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+python -c 'from mooncake import _store; from mooncake.store import MooncakeDistributedNoFRegister; print(_store.__file__)'
 ```
 
 ## Start the Mooncake master on the inference node
@@ -90,7 +67,7 @@ Start a fresh master with local endpoints for RPC (`50051`), metrics (`9003`) an
 
 ```bash
 RUN_DIR=$(mktemp -d)
-python -m mooncake.cli \
+"$MOONCAKE_PREFIX/bin/mooncake_master" \
   --rpc_address=127.0.0.1 --rpc_port=50051 \
   --metrics_host=127.0.0.1 --metrics_port=9003 \
   --enable_http_metadata_server=true \
@@ -208,6 +185,12 @@ curl -fsS http://127.0.0.1:8000/v1/completions \
 curl -fsS http://127.0.0.1:8000/v1/completions \
   -H 'Content-Type: application/json' --data-binary @"$RUN_DIR/request.json"
 ```
+
+## Build hardening
+
+Huawei developed the code for this feature and contributed it to the upstream open source repository. The upstream community provides the build hardening scripts used by this project. Huawei does not develop or maintain these scripts. The community is responsible for their implementation, build rules, updates, and ongoing maintenance.
+
+When building the code, we recommend enabling stack protection, building position-independent executables to support address space layout randomization (ASLR), making relocation data read-only (RELRO), and marking the stack as non-executable (NX). These measures help mitigate risks such as buffer overflows and code injection. The default build scripts are intended for basic validation only and do not guarantee compliance with the security requirements of every deployment.
 
 ## Change History
 

@@ -56,6 +56,10 @@ class AscendStoreTestPeer {
         client.local_buffer_nof_registered_ = result == ErrorCode::OK;
         return result;
     }
+    static std::weak_ptr<ClientBufferAllocator> LocalPoolLifetime(
+        RealClient &client) {
+        return client.client_buffer_allocator_;
+    }
     static bool CanReadMemoryDirectly(RealClient &client, void *buffer,
                                       size_t size) {
         Replica::Descriptor replica{};
@@ -170,6 +174,38 @@ TEST(AscendStoreSetupDeathTest, RejectsMalformedRouteBeforeConnecting) {
                                                                            : 1);
         },
         ::testing::ExitedWithCode(0), "Cannot read Mooncake config");
+}
+
+TEST(AscendStoreSetupDeathTest, FailedNoFPoolCleanupRetainsAllocation) {
+    // The production contract retains this mapping until process exit.
+    EXPECT_EXIT(
+        {
+            testing::InProcMaster master;
+            if (!master.Start(InProcMasterConfigBuilder().build())) std::exit(1);
+            auto client = RealClient::create();
+            if (client->setup_real("127.0.0.1", "P2PHANDSHAKE", 0, 64 << 10,
+                                  "tcp", "", master.master_address()) != 0)
+                std::exit(1);
+            auto probe = std::make_shared<RegistrationProbe>();
+            AscendStoreTestPeer::EnableDirect(*client, probe);
+            if (AscendStoreTestPeer::RegisterLocalPoolForNoF(*client) !=
+                ErrorCode::OK)
+                std::exit(1);
+            const auto pool = AscendStoreTestPeer::LocalPoolLifetime(*client);
+            probe->fail_unregister = true;
+            const int teardown = client->tearDownAll();
+            const int setup_retry = client->setup_real(
+                "127.0.0.1", "P2PHANDSHAKE", 0, 64 << 10, "tcp", "",
+                master.master_address());
+            client.reset();
+            master.Stop();
+            const int error = static_cast<int>(ErrorCode::INTERNAL_ERROR);
+            std::exit(teardown == error && setup_retry == error &&
+                              probe->unregisters == 1 && !pool.expired()
+                          ? 0
+                          : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
 }
 #endif
 

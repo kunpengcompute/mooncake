@@ -12,6 +12,7 @@ std::atomic<int> ub_registers{0}, ub_unregisters{0}, mr_registers{0},
     mr_unregisters{0};
 std::atomic<bool> fail_deregister{false};
 bool fail_query_device = false;
+uint64_t queried_max_mr_size = 4096;
 bool fail_register_mr = false;
 bool fail_register_ub = false;
 bool fail_unregister_ub = false;
@@ -38,7 +39,7 @@ extern "C" int halMemUnRegUbSegment(uint32_t, uint64_t) {
 }
 extern "C" int __wrap_ibv_query_device(ibv_context*, ibv_device_attr* attr) {
     if (fail_query_device) return EIO;
-    attr->max_mr_size = 4096;
+    attr->max_mr_size = queried_max_mr_size;
     return 0;
 }
 extern "C" ibv_mr* __wrap_ibv_reg_mr(ibv_pd* pd, void* addr, size_t length,
@@ -87,6 +88,7 @@ class AscendRegistrationTest : public testing::Test {
         ub_registers = ub_unregisters = mr_registers = mr_unregisters = 0;
         fail_deregister = false;
         fail_query_device = false;
+        queried_max_mr_size = 4096;
         fail_register_mr = false;
         fail_register_ub = false;
         fail_unregister_ub = false;
@@ -206,6 +208,25 @@ TEST_F(AscendRegistrationTest, FailedMrCreationCanBeRetried) {
                                   IBV_ACCESS_LOCAL_WRITE, &mr),
               0);
     EXPECT_NE(mr, nullptr);
+    EXPECT_EQ(mr_registers, 1);
+}
+
+TEST_F(AscendRegistrationTest, ZeroMrLimitCanBeRetriedWithoutCachingFailure) {
+    ASSERT_EQ(plane.RegisterRegion(memory.data(), memory.size()), 0);
+    ibv_mr* mr = nullptr;
+    queried_max_mr_size = 0;
+    EXPECT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 512,
+                                  IBV_ACCESS_LOCAL_WRITE, &mr),
+              -EINVAL);
+    EXPECT_EQ(mr, nullptr);
+    EXPECT_EQ(mr_registers, 0);
+
+    queried_max_mr_size = 2048;
+    ASSERT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 512,
+                                  IBV_ACCESS_LOCAL_WRITE, &mr),
+              0);
+    ASSERT_NE(mr, nullptr);
+    EXPECT_EQ(mr->length, 2048u);
     EXPECT_EQ(mr_registers, 1);
 }
 TEST_F(AscendRegistrationTest, UbFailuresPreserveRegistrationStateForRetry) {

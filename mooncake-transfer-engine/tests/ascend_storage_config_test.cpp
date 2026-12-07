@@ -110,6 +110,18 @@ TEST(AscendStorageConfigDeathTest, EmptyConfigFileFailsInitialization) {
         },
         ::testing::ExitedWithCode(0), "");
 }
+
+TEST(AscendStorageConfigDeathTest, UnreadableConfigFileFailsInitialization) {
+    EXPECT_EXIT(
+        {
+            if (setenv("MOONCAKE_CONFIG_PATH", "/proc/self/fd/-1", 1) != 0)
+                std::exit(1);
+            auto &config = AscendStorageConfig::GetInstance();
+            const int rc = config.InitializeFromEnvironment();
+            std::exit(rc == -EINVAL && !config.HasRoute() ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
 #endif
 TEST(AscendStorageConfig, PhysicalMappingAndInactivePlane) {
     auto root = Config();

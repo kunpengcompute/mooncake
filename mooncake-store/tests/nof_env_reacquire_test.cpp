@@ -12,6 +12,10 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdlib>
+#include <memory>
+#include <optional>
+#include <string>
 
 #include "nof/spdk_initiator.h"
 
@@ -80,6 +84,47 @@ TEST(SpdkInitiatorTest, UnknownControllerAndMissingHandleAreSafe) {
     EXPECT_TRUE(initiator.GetActiveNamespaces(endpoint).empty());
     EXPECT_EQ(initiator.PollAdminCompletions(nullptr), -ENXIO);
     EXPECT_TRUE(initiator.AbortSegment(nullptr));
+}
+
+TEST(SpdkInitiatorTest, ProbeRejectsMalformedNamespaceBeforeConnecting) {
+    SpdkInitiator initiator;
+    std::string reason;
+    const std::string endpoint =
+        "trtype:RDMA adrfam:IPv4 traddr:192.0.2.10 trsvcid:4420 "
+        "subnqn:nqn.2016-06.io.spdk:cnode1 ns:invalid";
+    EXPECT_FALSE(initiator.ProbeSegment(endpoint, 10, &reason));
+    if (reason == "spdk_env_init_fail") GTEST_SKIP() << "SPDK env unavailable";
+    EXPECT_EQ(reason, "open_fail");
+}
+
+TEST(SpdkInitiatorTest, RejectsOddHostPoolRegistrationSpan) {
+    SpdkInitiator initiator;
+    if (!initiator.GetCapabilities().requires_memory_registration)
+        GTEST_SKIP() << "SPDK build has no Host MR support";
+
+    SpdkDmaAllocator allocator;
+    void* buffer = allocator.Alloc(4096, 4096);
+    if (!buffer) GTEST_SKIP() << "SPDK DMA allocation unavailable";
+    const auto release = [&allocator](void* ptr) { allocator.Free(ptr); };
+    std::unique_ptr<void, decltype(release)> owner(buffer, release);
+
+    constexpr const char* name = "MC_NOF_HOST_MR_SIZE_MB";
+    const char* value = std::getenv(name);
+    const auto previous = value ? std::make_optional(std::string(value))
+                                : std::nullopt;
+    ASSERT_EQ(setenv(name, "3", 1), 0);
+    const auto result = initiator.RegisterHostPool(buffer, 4096);
+    if (previous) {
+        EXPECT_EQ(setenv(name, previous->c_str(), 1), 0);
+    } else {
+        EXPECT_EQ(unsetenv(name), 0);
+    }
+    EXPECT_EQ(result, ErrorCode::INVALID_PARAMS);
+    if (result == ErrorCode::OK || result == ErrorCode::NOF_REGISTRATION_STUCK) {
+        const auto cleanup = initiator.UnregisterMemory(buffer);
+        EXPECT_EQ(cleanup, ErrorCode::OK);
+        if (cleanup != ErrorCode::OK) (void)owner.release();
+    }
 }
 
 TEST(SpdkInitiatorTest, WritePaddingIsZeroAndReadSlotsAreExclusive) {

@@ -15,6 +15,7 @@ class AscendStoreTestPeer {
    public:
     static void EnableStaging(RealClient &client) {
         client.ascend_data_staging_ = true;
+        client.ascend_parameter_direct_ = false;
     }
     static void EnableNofHostBuffers(RealClient &client) {
         EnableStaging(client);
@@ -43,6 +44,9 @@ class AscendStoreTestPeer {
         return client.get_into_range_internal("range", buffer, dst_offset,
                                               src_offset, size, capacity, true);
     }
+    static ErrorCode CleanupNoFRegistrations(RealClient &client) {
+        return client.CleanupNofRegisteredBuffers();
+    }
 };
 namespace {
 class FakeAscend final : public device::AcceleratorDevice {
@@ -50,6 +54,7 @@ class FakeAscend final : public device::AcceleratorDevice {
     std::vector<std::pair<void *, size_t>> ranges;
     mutable std::atomic<size_t> d2h{0}, h2d{0};
     mutable std::atomic<bool> fail{false};
+    int pointer_device_id{-1};
     mutable std::promise<void> *copy_entered{nullptr};
     mutable std::shared_future<void> copy_release;
     device::AcceleratorVendor Vendor() const override {
@@ -61,7 +66,8 @@ class FakeAscend final : public device::AcceleratorDevice {
         for (auto [base, size] : ranges) {
             auto start = reinterpret_cast<uintptr_t>(base);
             if (address >= start && address - start < size)
-                return {.kind = device::MemoryKind::kDevice, .device_id = -1};
+                return {.kind = device::MemoryKind::kDevice,
+                        .device_id = pointer_device_id};
         }
         return {.kind = device::MemoryKind::kHost, .device_id = -1};
     }
@@ -136,6 +142,7 @@ class AscendStoreStagingTest : public ::testing::Test {
         fake.d2h = 0;
         fake.h2d = 0;
         fake.fail = false;
+        fake.pointer_device_id = -1;
         fake.copy_entered = nullptr;
         source.resize(8192);
         destination.resize(8192);
@@ -511,6 +518,74 @@ TEST_F(AscendStoreStagingTest, ParameterPlaneUsesPoolRegistrationOnlyForDdr) {
     EXPECT_NE(sender->register_host_pool(source.data(), source.size()), 0);
     ASSERT_EQ(sender->unregister_buffer(host.data()), 0);
     ASSERT_EQ(sender->unregister_buffer(host.data()), 0);
+}
+
+TEST_F(AscendStoreStagingTest, DeviceRegistrationChecksDeviceAndRange) {
+    alignas(4096) std::array<char, 4096> device_buffer{};
+    fake.ranges.emplace_back(device_buffer.data(), device_buffer.size());
+    const int invalid = static_cast<int>(ErrorCode::INVALID_PARAMS);
+
+    fake.pointer_device_id = 7;
+    EXPECT_EQ(sender->register_buffer(device_buffer.data(), device_buffer.size()),
+              invalid);
+    fake.pointer_device_id = -1;
+    EXPECT_EQ(sender->register_buffer(device_buffer.data(), device_buffer.size() + 1),
+              invalid);
+    ASSERT_EQ(sender->register_buffer(device_buffer.data(), device_buffer.size()),
+              0);
+    EXPECT_EQ(sender->unregister_buffer(device_buffer.data()), 0);
+}
+
+TEST_F(AscendStoreStagingTest, HostRegistrationFailureIsOptionalInParameterMode) {
+    alignas(4096) std::array<char, 4096> host{};
+    auto probe = std::make_shared<RegistrationProbe>();
+    probe->fail_host_register = true;
+    AscendStoreTestPeer::EnableDirect(*sender, probe);
+
+    ASSERT_EQ(sender->register_buffer(host.data(), host.size()), 0);
+    EXPECT_EQ(probe->host_registrations, 1);
+    EXPECT_EQ(probe->host_pool_registrations, 0);
+    EXPECT_EQ(sender->unregister_buffer(host.data()), 0);
+    EXPECT_EQ(probe->unregisters, 1);
+}
+
+TEST_F(AscendStoreStagingTest, NoFCleanupDoesNotSkipAscendRegistrationProtocol) {
+    auto probe = std::make_shared<RegistrationProbe>();
+    AscendStoreTestPeer::EnableDirect(*sender, probe);
+    EXPECT_EQ(AscendStoreTestPeer::CleanupNoFRegistrations(*sender),
+              ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(probe->unregisters, 0);
+
+    ASSERT_EQ(sender->tearDownAll(), 0);
+    EXPECT_EQ(probe->unregisters, 3);
+    EXPECT_EQ(AscendStoreTestPeer::CleanupNoFRegistrations(*sender), ErrorCode::OK);
+}
+
+TEST_F(AscendStoreStagingTest, TeardownReportsUnconfirmedNoFCleanup) {
+    for (auto *ptr : {source.data(), destination.data(), second.data()})
+        ASSERT_EQ(sender->unregister_buffer(ptr), 0);
+    auto probe = std::make_shared<RegistrationProbe>();
+    AscendStoreTestPeer::EnableDirect(*sender, probe);
+    ASSERT_EQ(sender->register_buffer(source.data(), source.size()), 0);
+    probe->fail_unregister = true;
+
+    EXPECT_EQ(sender->tearDownAll(), static_cast<int>(ErrorCode::INTERNAL_ERROR));
+    EXPECT_EQ(probe->unregisters, 1);
+}
+
+TEST_F(AscendStoreStagingTest, NoFHostModeRejectsUnregisteredDeviceBuffers) {
+    auto probe = std::make_shared<RegistrationProbe>();
+    AscendStoreTestPeer::EnableDirect(*sender, probe);
+    ASSERT_EQ(sender->unregister_buffer(destination.data()), 0);
+    const int prior_registrations = probe->device_registrations;
+    AscendStoreTestPeer::EnableNofHostBuffers(*sender);
+
+    EXPECT_EQ(sender->register_buffer(destination.data(), destination.size()),
+              static_cast<int>(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(sender->register_host_pool(destination.data(), destination.size()),
+              static_cast<int>(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(probe->device_registrations, prior_registrations);
+    EXPECT_EQ(probe->host_registrations, 0);
 }
 
 #ifdef USE_NOF

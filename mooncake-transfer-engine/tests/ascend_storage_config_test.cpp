@@ -245,6 +245,35 @@ TEST(AscendStorageConfig, ParsesExplicitIpv6Route) {
     EXPECT_EQ(device.gid_index, 0);
 }
 
+TEST(AscendStorageConfig, DeviceSelectionRequiresMatchingNonLegacyMode) {
+    const auto root = Config();
+    AscendStorageDevice device;
+    EXPECT_EQ(AscendStorageConfig::ParseDevice(
+                  root, 7, AscendTransferMode::ParameterDirect, device),
+              -EINVAL);
+    EXPECT_EQ(AscendStorageConfig::ParseDevice(
+                  root, -1, AscendTransferMode::DataStaging, device),
+              -EINVAL);
+    EXPECT_EQ(AscendStorageConfig::ParseDevice(Json::Value(Json::objectValue), 7,
+                                                AscendTransferMode::Legacy,
+                                                device),
+              -EINVAL);
+}
+
+TEST(AscendStorageConfig, LegacyDeviceNameMayBeEmptyButMustBeString) {
+    auto root = Config();
+    AscendStorageDevice device;
+    root["device_name"] = 7;
+    EXPECT_EQ(AscendStorageConfig::ParseDevice(
+                  root, 7, AscendTransferMode::DataStaging, device),
+              -EINVAL);
+    root["device_name"] = "";
+    ASSERT_EQ(AscendStorageConfig::ParseDevice(
+                  root, 7, AscendTransferMode::DataStaging, device),
+              0);
+    EXPECT_EQ(device.rdma_device, "hns_data_7");
+}
+
 TEST(AscendStorageConfig, RejectsInvalidRouteFields) {
     const struct {
         const char *field;

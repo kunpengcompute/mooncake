@@ -27,9 +27,11 @@ class AscendStoreTestPeer {
         client.nof_runtime_.initiator = std::move(initiator);
     }
     static bool PoolIsFree(RealClient &client) {
-        return client.client_buffer_allocator_
-            ->allocate(client.client_buffer_allocator_->size())
-            .has_value();
+        return ReserveEntirePool(client).has_value();
+    }
+    static std::optional<BufferHandle> ReserveEntirePool(RealClient &client) {
+        return client.client_buffer_allocator_->allocate(
+            client.client_buffer_allocator_->size());
     }
 };
 namespace {
@@ -264,6 +266,52 @@ TEST_F(AscendStoreStagingTest, RejectsInvalidAndOverlappingRegistrations) {
               std::vector<int>{0});
 }
 
+TEST_F(AscendStoreStagingTest, ReadReportsPoolExhaustionAndSucceedsAfterRelease) {
+    ASSERT_EQ(sender->put_from("pool-full", source.data(), source.size(), {}),
+              0);
+    {
+        auto reservation = AscendStoreTestPeer::ReserveEntirePool(*sender);
+        ASSERT_TRUE(reservation.has_value());
+        EXPECT_EQ(sender->get_into("pool-full", destination.data(),
+                                   destination.size()),
+                  static_cast<int>(ErrorCode::NO_AVAILABLE_HANDLE));
+        EXPECT_EQ(fake.h2d, 0);
+    }
+    ASSERT_EQ(sender->get_into("pool-full", destination.data(),
+                               destination.size()),
+              static_cast<int64_t>(source.size()));
+    EXPECT_EQ(destination, source);
+}
+
+TEST_F(AscendStoreStagingTest, RejectsSessionAndPartialRangeOperations) {
+    const std::vector<std::string> keys{"first", "second"};
+    const std::vector<int> invalid(keys.size(),
+                                   static_cast<int>(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(sender->batch_get_session_start(keys), invalid);
+    EXPECT_EQ(sender->batch_put_session_start(keys, {4096, 4096}, {}), invalid);
+    EXPECT_EQ(sender->batch_get_into_multi_buffer_ranges(
+                  keys, {{destination.data()}, {second.data()}},
+                  {{4096}, {4096}}, {{1}, {0}}),
+              invalid);
+}
+
+TEST_F(AscendStoreStagingTest, BatchReadRejectsMalformedSliceLists) {
+    const std::vector<int> invalid{static_cast<int>(ErrorCode::INVALID_PARAMS)};
+    EXPECT_EQ(sender->batch_get_into_multi_buffers(
+                  {"bad"}, {{destination.data(), second.data()}}, {{4096}}, false),
+              invalid);
+    EXPECT_EQ(sender->batch_get_into_multi_buffers(
+                  {"bad"}, {{nullptr}}, {{4096}}, false),
+              invalid);
+    EXPECT_EQ(sender->batch_get_into_multi_buffers(
+                  {"bad"}, {{destination.data()}}, {{0}}, false),
+              invalid);
+    EXPECT_EQ(sender->batch_get_into_multi_buffers(
+                  {"bad"}, {{destination.data()}}, {{SIZE_MAX}}, false),
+              invalid);
+    EXPECT_EQ(fake.h2d, 0);
+}
+
 TEST_F(AscendStoreStagingTest, UnregisterWaitsForActiveWrite) {
     std::promise<void> entered, release;
     fake.copy_release = release.get_future().share();
@@ -339,6 +387,30 @@ TEST_F(AscendStoreStagingTest, TeardownDropsAllReferencesToRegisteredDevice) {
     EXPECT_EQ(probe->unregisters, 1);
     EXPECT_EQ(sender->tearDownAll(), 0);
     EXPECT_EQ(probe->unregisters, 1);
+}
+
+TEST_F(AscendStoreStagingTest, TeUnregisterFailureDefersNoFCleanup) {
+    auto probe = std::make_shared<RegistrationProbe>();
+    AscendStoreTestPeer::EnableDirect(*sender, probe);
+    alignas(4096) std::array<char, 4096> host{};
+    ASSERT_EQ(sender->register_host_pool(host.data(), host.size()), 0);
+
+    RealClient::SetTeUnregisterHookForTesting(
+        [&](void *buffer) -> tl::expected<void, ErrorCode> {
+            EXPECT_EQ(buffer, host.data());
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        });
+    const auto result = sender->unregister_buffer(host.data());
+    RealClient::SetTeUnregisterHookForTesting(nullptr);
+
+    EXPECT_EQ(result, static_cast<int>(ErrorCode::INTERNAL_ERROR));
+    EXPECT_EQ(probe->unregisters, 0);
+    EXPECT_EQ(sender->register_host_pool(host.data(), host.size()),
+              static_cast<int>(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(sender->unregister_buffer(host.data()), 0);
+    EXPECT_EQ(probe->unregisters, 1);
+    EXPECT_EQ(sender->unregister_buffer(host.data()),
+              static_cast<int>(ErrorCode::INVALID_PARAMS));
 }
 
 TEST_F(AscendStoreStagingTest, ParameterPlaneUsesPoolRegistrationOnlyForDdr) {

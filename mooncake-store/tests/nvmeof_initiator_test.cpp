@@ -287,6 +287,30 @@ TEST(NofInterfaceTest, UnsupportedDeviceMemoryDoesNotRegisterHostPages) {
         -ENOTSUP);
 }
 
+TEST(NofLogicalSlicesTest, TrimsLastSliceToLogicalObjectLength) {
+    std::array<char, 16> buffer{};
+    std::vector<Slice> output;
+    ASSERT_TRUE(BuildNofLogicalSlices(
+        {{buffer.data(), 4}, {buffer.data() + 8, 8}}, 9, &output));
+    ASSERT_EQ(output.size(), 2u);
+    EXPECT_EQ(output[0].ptr, buffer.data());
+    EXPECT_EQ(output[0].size, 4u);
+    EXPECT_EQ(output[1].ptr, buffer.data() + 8);
+    EXPECT_EQ(output[1].size, 5u);
+}
+
+TEST(NofLogicalSlicesTest, RejectsInvalidSlicesAndInsufficientCapacity) {
+    std::array<char, 8> buffer{};
+    std::vector<Slice> output;
+    EXPECT_FALSE(BuildNofLogicalSlices({{buffer.data(), 8}}, 0, &output));
+    EXPECT_FALSE(BuildNofLogicalSlices({{buffer.data(), 8}}, 8, nullptr));
+    EXPECT_FALSE(BuildNofLogicalSlices({{nullptr, 8}}, 8, &output));
+    EXPECT_FALSE(BuildNofLogicalSlices({{buffer.data(), 0}}, 8, &output));
+    EXPECT_FALSE(BuildNofLogicalSlices({{buffer.data(), SIZE_MAX}}, 8, &output));
+    EXPECT_FALSE(BuildNofLogicalSlices({{buffer.data(), 8}}, 9, &output));
+    EXPECT_TRUE(output.empty());
+}
+
 TEST(NofSglCursorTest, ResetAndBoundedRangeCrossBufferBoundary) {
     std::array<char, 16> first{}, second{};
     NofSglCursor cursor;

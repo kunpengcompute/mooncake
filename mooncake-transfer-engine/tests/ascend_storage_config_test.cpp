@@ -2,6 +2,9 @@
 #include <cstdlib>
 
 #include <gtest/gtest.h>
+#if defined(__linux__) && GTEST_HAS_DEATH_TEST
+#include <unistd.h>
+#endif
 #include "transport/rdma_transport/ascend_storage_config.h"
 using namespace mooncake;
 namespace {
@@ -27,13 +30,68 @@ TEST(AscendStorageConfig, Legacy) {
 }
 
 #if defined(__linux__) && GTEST_HAS_DEATH_TEST
+namespace {
+[[noreturn]] void CheckConfigInitialization(const std::string &json,
+                                            int expected_result) {
+    char path[] = "/tmp/mooncake-ascend-config-XXXXXX";
+    const int fd = mkstemp(path);
+    if (fd < 0 || unlink(path) != 0) std::exit(1);
+    if (write(fd, json.data(), json.size()) !=
+        static_cast<ssize_t>(json.size()))
+        std::exit(1);
+    const auto descriptor_path = "/proc/self/fd/" + std::to_string(fd);
+    if (setenv("MOONCAKE_CONFIG_PATH", descriptor_path.c_str(), 1) != 0)
+        std::exit(1);
+
+    auto &config = AscendStorageConfig::GetInstance();
+    const int rc = config.InitializeFromEnvironment();
+    if (unsetenv("MOONCAKE_CONFIG_PATH") != 0) std::exit(1);
+    const int cached_result = config.InitializeFromEnvironment();
+    std::exit(rc == expected_result && cached_result == expected_result &&
+                       config.Mode() == AscendTransferMode::Legacy &&
+                       !config.HasRoute()
+                   ? 0
+                   : 1);
+}
+}  // namespace
+
+TEST(AscendStorageConfigDeathTest, ReadsValidLegacyConfiguration) {
+    EXPECT_EXIT(CheckConfigInitialization("{}", 0),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST(AscendStorageConfigDeathTest, CachesInvalidActivePlaneError) {
+    auto root = Config();
+    root["data_plane"]["schema_version"] = 2;
+    EXPECT_EXIT(CheckConfigInitialization(root.toStyledString(), -EINVAL),
+                ::testing::ExitedWithCode(0), "");
+}
+
+#ifndef USE_ASCEND_STAGING
+TEST(AscendStorageConfigDeathTest, ReportsUnavailableStagingSupport) {
+    EXPECT_EXIT(CheckConfigInitialization(Config().toStyledString(), -ENOTSUP),
+                ::testing::ExitedWithCode(0), "");
+}
+#endif
+
+#ifndef USE_ASCEND_NDR
+TEST(AscendStorageConfigDeathTest, ReportsUnavailableParameterPlaneSupport) {
+    auto root = Config();
+    root["ascend_transfer"]["mode"] = "parameter_direct";
+    root["parameter_plane"] = root["data_plane"];
+    root["parameter_plane"]["memory_registration"] = "ub";
+    EXPECT_EXIT(CheckConfigInitialization(root.toStyledString(), -ENOTSUP),
+                ::testing::ExitedWithCode(0), "");
+}
+#endif
+
 TEST(AscendStorageConfigDeathTest, MissingEnvironmentUsesLegacyMode) {
     EXPECT_EXIT(
         {
-            if (unsetenv("MOONCAKE_CONFIG_PATH") != 0) std::_Exit(1);
+            if (unsetenv("MOONCAKE_CONFIG_PATH") != 0) std::exit(1);
             auto &config = AscendStorageConfig::GetInstance();
             const int rc = config.InitializeFromEnvironment();
-            std::_Exit(rc == 0 && config.Mode() == AscendTransferMode::Legacy &&
+            std::exit(rc == 0 && config.Mode() == AscendTransferMode::Legacy &&
                                !config.HasRoute()
                            ? 0
                            : 1);
@@ -45,10 +103,10 @@ TEST(AscendStorageConfigDeathTest, EmptyConfigFileFailsInitialization) {
     EXPECT_EXIT(
         {
             if (setenv("MOONCAKE_CONFIG_PATH", "/dev/null", 1) != 0)
-                std::_Exit(1);
+                std::exit(1);
             const auto rc =
                 AscendStorageConfig::GetInstance().InitializeFromEnvironment();
-            std::_Exit(rc == -EINVAL ? 0 : 1);
+            std::exit(rc == -EINVAL ? 0 : 1);
         },
         ::testing::ExitedWithCode(0), "");
 }

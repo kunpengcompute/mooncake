@@ -13,6 +13,8 @@ std::atomic<int> ub_registers{0}, ub_unregisters{0}, mr_registers{0},
 std::atomic<bool> fail_deregister{false};
 bool fail_query_device = false;
 bool fail_register_mr = false;
+bool fail_register_ub = false;
+bool fail_unregister_ub = false;
 int pointer_device = 7;
 }  // namespace
 
@@ -24,11 +26,11 @@ extern "C" aclError aclrtPointerGetAttributes(const void*,
 }
 extern "C" int halMemRegUbSegment(uint32_t, uint64_t, uint64_t) {
     ++ub_registers;
-    return 0;
+    return fail_register_ub ? EIO : 0;
 }
 extern "C" int halMemUnRegUbSegment(uint32_t, uint64_t) {
     ++ub_unregisters;
-    return 0;
+    return fail_unregister_ub ? EIO : 0;
 }
 extern "C" int __wrap_ibv_query_device(ibv_context*, ibv_device_attr* attr) {
     if (fail_query_device) return EIO;
@@ -82,12 +84,15 @@ class AscendRegistrationTest : public testing::Test {
         fail_deregister = false;
         fail_query_device = false;
         fail_register_mr = false;
+        fail_register_ub = false;
+        fail_unregister_ub = false;
         pointer_device = 7;
         pd.context = &context;
         other_pd.context = &context;
     }
     void TearDown() override {
         fail_deregister = false;
+        fail_unregister_ub = false;
         AscendParameterPlane::GetInstance().Shutdown();
     }
     AscendParameterPlane& plane = AscendParameterPlane::GetInstance();
@@ -196,6 +201,28 @@ TEST_F(AscendRegistrationTest, FailedMrCreationCanBeRetried) {
               0);
     EXPECT_NE(mr, nullptr);
     EXPECT_EQ(mr_registers, 1);
+}
+TEST_F(AscendRegistrationTest, UbFailuresPreserveRegistrationStateForRetry) {
+    EXPECT_EQ(plane.RegisterRegion(nullptr, memory.size()), -EINVAL);
+    EXPECT_EQ(plane.RegisterRegion(memory.data(), SIZE_MAX), -EOVERFLOW);
+    EXPECT_EQ(ub_registers, 0);
+
+    fail_register_ub = true;
+    EXPECT_EQ(plane.RegisterRegion(memory.data(), memory.size()), -EIO);
+    EXPECT_FALSE(plane.Contains(memory.data(), 512));
+    EXPECT_EQ(plane.UnregisterRegion(memory.data()), -ENOENT);
+
+    fail_register_ub = false;
+    ASSERT_EQ(plane.RegisterRegion(memory.data(), memory.size()), 0);
+    fail_unregister_ub = true;
+    EXPECT_EQ(plane.UnregisterRegion(memory.data()), -EIO);
+    EXPECT_TRUE(plane.Contains(memory.data(), 512));
+
+    fail_unregister_ub = false;
+    EXPECT_EQ(plane.UnregisterRegion(memory.data()), 0);
+    EXPECT_FALSE(plane.Contains(memory.data(), 512));
+    EXPECT_EQ(ub_registers, 2);
+    EXPECT_EQ(ub_unregisters, 2);
 }
 }  // namespace
 }  // namespace mooncake

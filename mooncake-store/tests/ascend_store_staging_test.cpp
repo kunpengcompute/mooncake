@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -214,6 +215,39 @@ TEST_F(AscendStoreStagingTest, FailedReadCopyReleasesStagingBuffer) {
     EXPECT_EQ(source, destination);
 }
 
+TEST_F(AscendStoreStagingTest, SingleBufferWritesAndUpsertUseStaging) {
+    const ReplicateConfig config;
+    ASSERT_EQ(sender->put_from("single", source.data(), source.size(), config),
+              0);
+    ASSERT_EQ(sender->batch_put_from({"batched"}, {source.data()},
+                                     {source.size()}, config),
+              std::vector<int>{0});
+    ASSERT_EQ(sender->get_into("single", destination.data(), destination.size()),
+              static_cast<int64_t>(source.size()));
+    EXPECT_EQ(destination, source);
+
+    std::fill(second.begin(), second.end(), 'x');
+    ASSERT_EQ(sender->batch_upsert_from_multi_buffers(
+                  {"batched"}, {{second.data()}}, {{second.size()}}, config),
+              std::vector<int>{0});
+    ASSERT_EQ(sender->get_into("batched", destination.data(), destination.size()),
+              static_cast<int64_t>(second.size()));
+    EXPECT_EQ(destination, second);
+    EXPECT_TRUE(AscendStoreTestPeer::PoolIsFree(*sender));
+}
+
+TEST_F(AscendStoreStagingTest, NoFHostModeRejectsMemoryOnlyReplicas) {
+    ASSERT_EQ(sender->put_from("memory-only", source.data(), source.size(), {}),
+              0);
+    AscendStoreTestPeer::EnableNofHostBuffers(*sender);
+    EXPECT_EQ(sender->batch_get_into({"memory-only"}, {destination.data()},
+                                     {destination.size()}),
+              std::vector<int64_t>{static_cast<int>(ErrorCode::INVALID_REPLICA)});
+    EXPECT_EQ(sender->batch_upsert_from_multi_buffers(
+                  {"memory-only"}, {{source.data()}}, {{source.size()}}, {}),
+              std::vector<int>{static_cast<int>(ErrorCode::INVALID_PARAMS)});
+}
+
 TEST_F(AscendStoreStagingTest, RejectsInvalidAndOverlappingRegistrations) {
     const auto invalid = static_cast<int>(ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(sender->register_buffer(nullptr, source.size()), invalid);
@@ -289,6 +323,21 @@ TEST_F(AscendStoreStagingTest, FailedDeviceRegistrationCanBeRetried) {
     EXPECT_EQ(sender->register_buffer(source.data(), source.size()), 0);
     EXPECT_EQ(probe->device_registrations, 2);
     EXPECT_EQ(sender->unregister_buffer(source.data()), 0);
+}
+
+TEST_F(AscendStoreStagingTest, TeardownDropsAllReferencesToRegisteredDevice) {
+    for (auto *ptr : {source.data(), destination.data(), second.data()})
+        ASSERT_EQ(sender->unregister_buffer(ptr), 0);
+    auto probe = std::make_shared<RegistrationProbe>();
+    AscendStoreTestPeer::EnableDirect(*sender, probe);
+    ASSERT_EQ(sender->register_buffer(source.data(), source.size()), 0);
+    ASSERT_EQ(sender->register_buffer(source.data(), source.size()), 0);
+    ASSERT_EQ(probe->device_registrations, 1);
+
+    EXPECT_EQ(sender->tearDownAll(), 0);
+    EXPECT_EQ(probe->unregisters, 1);
+    EXPECT_EQ(sender->tearDownAll(), 0);
+    EXPECT_EQ(probe->unregisters, 1);
 }
 
 TEST_F(AscendStoreStagingTest, ParameterPlaneUsesPoolRegistrationOnlyForDdr) {

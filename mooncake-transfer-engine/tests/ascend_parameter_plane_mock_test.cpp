@@ -2,6 +2,7 @@
 #include <acl/acl.h>
 #include <atomic>
 #include <array>
+#include <cerrno>
 #include <thread>
 #include <vector>
 #include "transport/rdma_transport/ascend_parameter_plane.h"
@@ -10,6 +11,8 @@ namespace {
 std::atomic<int> ub_registers{0}, ub_unregisters{0}, mr_registers{0},
     mr_unregisters{0};
 std::atomic<bool> fail_deregister{false};
+bool fail_query_device = false;
+bool fail_register_mr = false;
 int pointer_device = 7;
 }  // namespace
 
@@ -28,11 +31,16 @@ extern "C" int halMemUnRegUbSegment(uint32_t, uint64_t) {
     return 0;
 }
 extern "C" int __wrap_ibv_query_device(ibv_context*, ibv_device_attr* attr) {
+    if (fail_query_device) return EIO;
     attr->max_mr_size = 4096;
     return 0;
 }
 extern "C" ibv_mr* __wrap_ibv_reg_mr(ibv_pd* pd, void* addr, size_t length,
                                      int) {
+    if (fail_register_mr) {
+        errno = ENOMEM;
+        return nullptr;
+    }
     auto* mr = new ibv_mr{};
     mr->pd = pd;
     mr->addr = addr;
@@ -72,6 +80,8 @@ class AscendRegistrationTest : public testing::Test {
         AscendParameterPlaneTestPeer::Enable();
         ub_registers = ub_unregisters = mr_registers = mr_unregisters = 0;
         fail_deregister = false;
+        fail_query_device = false;
+        fail_register_mr = false;
         pointer_device = 7;
         pd.context = &context;
         other_pd.context = &context;
@@ -161,6 +171,31 @@ TEST_F(AscendRegistrationTest, RejectsForeignDeviceAndOverlappingRanges) {
     EXPECT_EQ(plane.GetOrCreateMr(&pd, memory.data(), memory.size(),
                                   IBV_ACCESS_LOCAL_WRITE, &mr),
               -E2BIG);
+}
+
+TEST_F(AscendRegistrationTest, FailedMrCreationCanBeRetried) {
+    ASSERT_EQ(plane.RegisterRegion(memory.data(), memory.size()), 0);
+    ibv_mr* mr = nullptr;
+    fail_query_device = true;
+    EXPECT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 512,
+                                  IBV_ACCESS_LOCAL_WRITE, &mr),
+              -EIO);
+    EXPECT_EQ(mr, nullptr);
+
+    fail_query_device = false;
+    fail_register_mr = true;
+    EXPECT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 512,
+                                  IBV_ACCESS_LOCAL_WRITE, &mr),
+              -ENOMEM);
+    EXPECT_EQ(mr, nullptr);
+    EXPECT_EQ(mr_registers, 0);
+
+    fail_register_mr = false;
+    ASSERT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 512,
+                                  IBV_ACCESS_LOCAL_WRITE, &mr),
+              0);
+    EXPECT_NE(mr, nullptr);
+    EXPECT_EQ(mr_registers, 1);
 }
 }  // namespace
 }  // namespace mooncake

@@ -107,6 +107,41 @@ TEST(AscendStorageConfig, RejectRouteConflictAndBadAddress) {
               0);
 }
 
+TEST(AscendStorageConfig, RejectsInvalidConfigurationShapes) {
+    AscendTransferMode mode;
+    EXPECT_EQ(AscendStorageConfig::ParseMode(Json::Value("rdma"), mode),
+              -EINVAL);
+
+    auto root = Config();
+    root["ascend_transfer"] = "data_staging";
+    EXPECT_EQ(AscendStorageConfig::ParseMode(root, mode), -EINVAL);
+    root["ascend_transfer"] = Json::Value(Json::objectValue);
+    root["ascend_transfer"]["mode"] = 1;
+    EXPECT_EQ(AscendStorageConfig::ParseMode(root, mode), -EINVAL);
+
+    root = Config();
+    root["data_plane"]["strict_route"] = "true";
+    EXPECT_EQ(AscendStorageConfig::ParseMode(root, mode), -EINVAL);
+    root["data_plane"].removeMember("strict_route");
+    ASSERT_EQ(AscendStorageConfig::ParseMode(root, mode), 0);
+    EXPECT_EQ(mode, AscendTransferMode::DataStaging);
+    root["data_plane"]["devices"] = Json::Value(Json::arrayValue);
+    EXPECT_EQ(AscendStorageConfig::ParseMode(root, mode), -EINVAL);
+}
+
+TEST(AscendStorageConfig, RequiresUbRegistrationOnParameterPlane) {
+    auto root = Config();
+    root["ascend_transfer"]["mode"] = "parameter_direct";
+    root["parameter_plane"] = root["data_plane"];
+    AscendTransferMode mode;
+    EXPECT_EQ(AscendStorageConfig::ParseMode(root, mode), -EINVAL);
+    root["parameter_plane"]["memory_registration"] = "host";
+    EXPECT_EQ(AscendStorageConfig::ParseMode(root, mode), -EINVAL);
+    root["parameter_plane"]["memory_registration"] = "ub";
+    ASSERT_EQ(AscendStorageConfig::ParseMode(root, mode), 0);
+    EXPECT_EQ(mode, AscendTransferMode::ParameterDirect);
+}
+
 TEST(AscendStorageConfig, ParsesExplicitIpv6Route) {
     auto root = Config();
     auto &entry = root["data_plane"]["devices"]["7"];

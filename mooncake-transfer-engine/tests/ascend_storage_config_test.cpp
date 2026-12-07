@@ -1,4 +1,5 @@
 #include <cerrno>
+#include <cstdlib>
 
 #include <gtest/gtest.h>
 #include "transport/rdma_transport/ascend_storage_config.h"
@@ -24,6 +25,34 @@ TEST(AscendStorageConfig, Legacy) {
         0);
     EXPECT_EQ(mode, AscendTransferMode::Legacy);
 }
+
+#if defined(__linux__) && GTEST_HAS_DEATH_TEST
+TEST(AscendStorageConfigDeathTest, MissingEnvironmentUsesLegacyMode) {
+    EXPECT_EXIT(
+        {
+            if (unsetenv("MOONCAKE_CONFIG_PATH") != 0) std::_Exit(1);
+            auto &config = AscendStorageConfig::GetInstance();
+            const int rc = config.InitializeFromEnvironment();
+            std::_Exit(rc == 0 && config.Mode() == AscendTransferMode::Legacy &&
+                               !config.HasRoute()
+                           ? 0
+                           : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST(AscendStorageConfigDeathTest, EmptyConfigFileFailsInitialization) {
+    EXPECT_EXIT(
+        {
+            if (setenv("MOONCAKE_CONFIG_PATH", "/dev/null", 1) != 0)
+                std::_Exit(1);
+            const auto rc =
+                AscendStorageConfig::GetInstance().InitializeFromEnvironment();
+            std::_Exit(rc == -EINVAL ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+#endif
 TEST(AscendStorageConfig, PhysicalMappingAndInactivePlane) {
     auto root = Config();
     root["parameter_plane"] = "invalid but inactive";

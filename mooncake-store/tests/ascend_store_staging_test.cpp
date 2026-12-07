@@ -8,6 +8,7 @@
 #include "real_client.h"
 #include "device/accelerator_registry.h"
 #include "test_server_helpers.h"
+#include "transfer_task.h"
 
 namespace mooncake {
 class AscendStoreTestPeer {
@@ -360,6 +361,12 @@ class HostRoundTripInitiator final : public RegistrationProbe {
    public:
     void *source{nullptr}, *destination{nullptr};
     std::array<char, 4096> storage{};
+    bool vector_io{false};
+    int vector_writes{0};
+
+    NofCapabilities GetCapabilities() const override {
+        return {.supports_sgl = vector_io};
+    }
 
     NofSegmentHandle *OpenSegment(const std::string &) override {
         return reinterpret_cast<NofSegmentHandle *>(&handle_);
@@ -377,6 +384,21 @@ class HostRoundTripInitiator final : public RegistrationProbe {
         pending_ = adaptor;
         return 0;
     }
+    int SubmitIOV(NofSegmentHandle *, const std::vector<NofBuffer> &buffers,
+                  uint64_t, uint64_t bytes, NofIOOp op, NofIOAdaptor *adaptor,
+                  size_t buffer_offset) override {
+        if (!vector_io || pending_ || op != NofIOOp::kWrite ||
+            bytes != storage.size() || buffer_offset != 0 ||
+            buffers.size() != 2 || buffers[0].size != bytes / 2 ||
+            buffers[1].size != bytes / 2)
+            return -EINVAL;
+        std::memcpy(storage.data(), buffers[0].data, buffers[0].size);
+        std::memcpy(storage.data() + buffers[0].size, buffers[1].data,
+                    buffers[1].size);
+        ++vector_writes;
+        pending_ = adaptor;
+        return 0;
+    }
     int64_t PollCompletion(NofSegmentHandle *, uint32_t) override {
         if (!pending_) return 0;
         auto *adaptor = pending_;
@@ -389,6 +411,67 @@ class HostRoundTripInitiator final : public RegistrationProbe {
     uint64_t handle_{0};
     NofIOAdaptor *pending_{nullptr};
 };
+
+TEST_F(AscendStoreStagingTest, NoFDeviceSlicesUseVectorIoForDisjointBuffers) {
+    constexpr size_t block = 4096;
+    alignas(block) std::array<char, 3 * block> device_buffer{};
+    alignas(block) std::array<char, block> host_buffer{};
+    fake.ranges.emplace_back(device_buffer.data(), device_buffer.size());
+    std::fill_n(device_buffer.begin(), block, 'a');
+
+    TransferEngine engine;
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1", "127.0.0.1", 0), 0);
+    std::shared_ptr<StorageBackend> backend;
+    auto initiator = std::make_shared<HostRoundTripInitiator>();
+    initiator->source = device_buffer.data();
+    TransferSubmitter submitter(engine, backend, "127.0.0.1", nullptr, 0,
+                                initiator);
+    Replica::Descriptor replica{};
+    replica.status = ReplicaStatus::COMPLETE;
+    replica.descriptor_variant = NoFDescriptor{
+        {block, 0, "nof", "mock-nof-endpoint"}, block, block};
+
+    std::vector<Slice> mixed{{device_buffer.data(), block / 2},
+                             {host_buffer.data(), block / 2}};
+    EXPECT_FALSE(submitter.submit(replica, mixed, TransferRequest::WRITE));
+
+    std::vector<Slice> disjoint{{device_buffer.data(), block / 2},
+                                {device_buffer.data() + block, block / 2}};
+    EXPECT_FALSE(submitter.submit(replica, disjoint, TransferRequest::WRITE));
+
+    std::vector<Slice> unaligned{{device_buffer.data() + 1, block}};
+    EXPECT_FALSE(submitter.submit(replica, unaligned, TransferRequest::WRITE));
+    EXPECT_EQ(initiator->storage.front(), '\0');
+
+    std::vector<Slice> contiguous{{device_buffer.data(), block / 2},
+                                  {device_buffer.data() + block / 2, block / 2}};
+    auto write = submitter.submit(replica, contiguous, TransferRequest::WRITE);
+    ASSERT_TRUE(write.has_value());
+    ASSERT_EQ(write->get(), ErrorCode::OK);
+    EXPECT_TRUE(std::equal(initiator->storage.begin(), initiator->storage.end(),
+                           device_buffer.begin()));
+
+    initiator->vector_io = true;
+    std::vector<Slice> unaligned_vector{
+        {device_buffer.data(), block / 2},
+        {device_buffer.data() + block + 1, block / 2}};
+    EXPECT_FALSE(
+        submitter.submit(replica, unaligned_vector, TransferRequest::WRITE));
+    EXPECT_EQ(initiator->vector_writes, 0);
+
+    std::fill_n(device_buffer.begin() + block, block / 2, 'b');
+    auto vector_write =
+        submitter.submit(replica, disjoint, TransferRequest::WRITE);
+    ASSERT_TRUE(vector_write.has_value());
+    ASSERT_EQ(vector_write->get(), ErrorCode::OK);
+    EXPECT_EQ(initiator->vector_writes, 1);
+    EXPECT_TRUE(std::all_of(initiator->storage.begin(),
+                            initiator->storage.begin() + block / 2,
+                            [](char byte) { return byte == 'a'; }));
+    EXPECT_TRUE(std::all_of(initiator->storage.begin() + block / 2,
+                            initiator->storage.end(),
+                            [](char byte) { return byte == 'b'; }));
+}
 
 TEST(AscendNofHostBuffersTest, ReusesRegisteredBuffersWithoutStaging) {
     testing::InProcMaster master;

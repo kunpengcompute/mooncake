@@ -120,6 +120,7 @@ class RegistrationProbe : public NVMeoFInitiator {
     int host_pool_registrations{0};
     bool fail_register{false}, fail_unregister{false};
     bool fail_host_register{false};
+    bool stuck_host_registration{false};
     NofSegmentHandle *OpenSegment(const std::string &) override {
         return nullptr;
     }
@@ -134,6 +135,7 @@ class RegistrationProbe : public NVMeoFInitiator {
     int64_t PollCompletion(NofSegmentHandle *, uint32_t) override { return 0; }
     ErrorCode RegisterMemory(void *, size_t) override {
         ++host_registrations;
+        if (stuck_host_registration) return ErrorCode::NOF_REGISTRATION_STUCK;
         return fail_host_register ? ErrorCode::INVALID_PARAMS : ErrorCode::OK;
     }
     ErrorCode RegisterDeviceMemory(void *, size_t) override {
@@ -588,6 +590,64 @@ TEST_F(AscendStoreStagingTest, HostRegistrationFailureIsOptionalInParameterMode)
     EXPECT_EQ(probe->host_registrations, 1);
     EXPECT_EQ(probe->host_pool_registrations, 0);
     EXPECT_EQ(sender->unregister_buffer(host.data()), 0);
+    EXPECT_EQ(probe->unregisters, 1);
+}
+
+TEST_F(AscendStoreStagingTest, StuckHostRegistrationBlocksUseUntilCleanup) {
+    alignas(4096) std::array<char, 4096> host{};
+    auto probe = std::make_shared<RegistrationProbe>();
+    probe->stuck_host_registration = true;
+    probe->fail_unregister = true;
+    AscendStoreTestPeer::EnableDirect(*sender, probe);
+
+    EXPECT_EQ(sender->register_buffer(host.data(), host.size()),
+              static_cast<int>(ErrorCode::NOF_REGISTRATION_STUCK));
+    EXPECT_EQ(probe->unregisters, 1);
+    EXPECT_EQ(sender->put_from("quarantined", host.data(), host.size(), {}),
+              static_cast<int>(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(sender->register_buffer(host.data(), host.size()),
+              static_cast<int>(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(probe->host_registrations, 1);
+
+    probe->fail_unregister = false;
+    ASSERT_EQ(sender->unregister_buffer(host.data()), 0);
+    EXPECT_EQ(probe->unregisters, 2);
+    probe->stuck_host_registration = false;
+    ASSERT_EQ(sender->register_buffer(host.data(), host.size()), 0);
+    EXPECT_EQ(sender->unregister_buffer(host.data()), 0);
+}
+
+TEST_F(AscendStoreStagingTest, ParameterModeCanSkipTransferEngineHbmRegistration) {
+    constexpr const char *name = "MC_NOF_SKIP_TE_HBM_MR";
+    const char *value = std::getenv(name);
+    const auto previous = value ? std::make_optional(std::string(value))
+                                : std::nullopt;
+    for (auto *ptr : {source.data(), destination.data(), second.data()})
+        ASSERT_EQ(sender->unregister_buffer(ptr), 0);
+
+    auto probe = std::make_shared<RegistrationProbe>();
+    AscendStoreTestPeer::EnableDirect(*sender, probe);
+    ASSERT_EQ(setenv(name, "1", 1), 0);
+    const int registration_result =
+        sender->register_buffer(source.data(), source.size());
+    if (previous) {
+        EXPECT_EQ(setenv(name, previous->c_str(), 1), 0);
+    } else {
+        EXPECT_EQ(unsetenv(name), 0);
+    }
+    ASSERT_EQ(registration_result, 0);
+
+    int te_unregisters = 0;
+    RealClient::SetTeUnregisterHookForTesting(
+        [&](void *) -> tl::expected<void, ErrorCode> {
+            ++te_unregisters;
+            return {};
+        });
+    const int unregister_result = sender->unregister_buffer(source.data());
+    RealClient::SetTeUnregisterHookForTesting(nullptr);
+    EXPECT_EQ(unregister_result, 0);
+    EXPECT_EQ(te_unregisters, 0);
+    EXPECT_EQ(probe->device_registrations, 1);
     EXPECT_EQ(probe->unregisters, 1);
 }
 

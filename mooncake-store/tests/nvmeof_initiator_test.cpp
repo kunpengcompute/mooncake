@@ -258,7 +258,19 @@ INSTANTIATE_TEST_SUITE_P(AlignedAndPartialBlocks, NofClientSlicesTest,
                          testing::Values(0u, 1u, 17u));
 #endif
 
-TEST(NofWorkerPoolTest, VectorBuffersKeepOffsetsAcrossChunks) {
+class NofWorkerVectorTest : public testing::TestWithParam<bool> {
+   protected:
+    void SetPayload(NofTask& task, std::vector<Slice> slices) {
+        if (GetParam()) {
+            for (const auto& slice : slices)
+                task.buffers.push_back({slice.ptr, slice.size});
+        } else {
+            task.slices = std::move(slices);
+        }
+    }
+};
+
+TEST_P(NofWorkerVectorTest, VectorBuffersKeepOffsetsAcrossChunks) {
     auto mock = std::make_shared<VectorMockInitiator>();
     constexpr size_t size = 2 * 1024 * 1024;
     constexpr size_t offset = 8192;
@@ -269,8 +281,8 @@ TEST(NofWorkerPoolTest, VectorBuffersKeepOffsetsAcrossChunks) {
         auto* seg = mock->OpenSegment("vector");
         auto state = std::make_shared<NofOperationState>();
         NofTask task(seg, nullptr, offset, size, NofIOOp::kWrite, state);
-        task.buffers = {{first.data(), first.size()},
-                        {second.data(), second.size()}};
+        SetPayload(task, {{first.data(), first.size()},
+                          {second.data(), second.size()}});
         pool.submitTask(std::move(task));
         state->wait_for_completion();
         ASSERT_EQ(state->get_result(), ErrorCode::OK);
@@ -285,7 +297,7 @@ TEST(NofWorkerPoolTest, VectorBuffersKeepOffsetsAcrossChunks) {
                             [](auto byte) { return byte == 0; }));
 }
 
-TEST(NofWorkerPoolTest, VectorSubmitFailureCompletesWithoutOutstandingIO) {
+TEST_P(NofWorkerVectorTest, VectorSubmitFailureCompletesWithoutOutstandingIO) {
     auto mock = std::make_shared<VectorMockInitiator>();
     mock->fail_submit_ = true;
     NofWorkerPool pool(mock, 0);
@@ -293,11 +305,14 @@ TEST(NofWorkerPoolTest, VectorSubmitFailureCompletesWithoutOutstandingIO) {
     std::array<uint8_t, 8192> buffer{};
     NofTask task(mock->OpenSegment("failed-vector"), nullptr, 0, buffer.size(),
                  NofIOOp::kWrite, state);
-    task.buffers = {{buffer.data(), 4096}, {buffer.data() + 4096, 4096}};
+    SetPayload(task, {{buffer.data(), 4096}, {buffer.data() + 4096, 4096}});
     pool.submitTask(std::move(task));
     state->wait_for_completion();
     EXPECT_EQ(state->get_result(), ErrorCode::TRANSFER_FAIL);
 }
+
+INSTANTIATE_TEST_SUITE_P(CallbacksAndBufferVectors, NofWorkerVectorTest,
+                         testing::Bool());
 
 TEST(NofInterfaceTest, UnsupportedDeviceMemoryDoesNotRegisterHostPages) {
     MockInitiator mock;

@@ -278,6 +278,17 @@ add_store_test(cxl_segment_config_test cxl_segment_config_test.cpp)
 add_store_test(client_numa_config_test client_numa_config_test.cpp)
 add_store_test(local_hot_cache_config_test local_hot_cache_config_test.cpp)
 add_store_test(nof_staging_device_test nof_staging_device_test.cpp)
+if(USE_ASCEND
+   OR USE_ASCEND_DIRECT
+   OR USE_UBSHMEM)
+  # Compile the real implementation with the CANN headers and substitute the ACL
+  # runtime only in this test process.
+  add_executable(nof_staging_acl_test nof_staging_acl_test.cpp
+                                      ../src/nof_staging_device.cpp)
+  target_include_directories(nof_staging_acl_test PRIVATE ../include)
+  target_link_libraries(nof_staging_acl_test PRIVATE gtest_main)
+  add_test(NAME nof_staging_acl_test COMMAND nof_staging_acl_test)
+endif()
 add_store_test(client_local_hot_cache_test client_local_hot_cache_test.cpp)
 add_store_test(local_hot_cache_concurrency_test
                local_hot_cache_concurrency_test.cpp)

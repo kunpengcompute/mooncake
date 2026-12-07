@@ -464,7 +464,7 @@ struct NofMetric;
  * @brief NoF operation descriptor (byte-oriented, opaque handle)
  */
 struct NofTask {
-    std::vector<NofBuffer> buffers;
+    std::shared_ptr<const NofSgl> sgl;
     NofSegmentHandle* seg_handle;
     void* ptr;
     std::vector<Slice> slices;

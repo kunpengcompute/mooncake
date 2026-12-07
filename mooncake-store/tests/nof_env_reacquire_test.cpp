@@ -40,7 +40,10 @@ TEST(SpdkInitiatorTest, InvalidArgumentsDoNotRequireAnSpdkEnvironment) {
     EXPECT_EQ(initiator.SubmitIOV(nullptr, 0, buffer.size(), NofIOOp::kRead,
                                   &sgl_adaptor),
               -EINVAL);
-    EXPECT_EQ(initiator.SubmitIOV(nullptr, {{buffer.data(), buffer.size()}}, 0,
+    const NofBuffer buffers[] = {{buffer.data(), buffer.size()}};
+    auto sgl = initiator.PrepareIOV(buffers);
+    ASSERT_TRUE(sgl);
+    EXPECT_EQ(initiator.SubmitIOV(nullptr, sgl, 0,
                                   buffer.size(), NofIOOp::kWrite, &adaptor),
               -EINVAL);
     EXPECT_EQ(initiator.PollCompletion(nullptr, 1), -EINVAL);

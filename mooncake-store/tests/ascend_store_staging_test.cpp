@@ -879,17 +879,22 @@ class HostRoundTripInitiator final : public RegistrationProbe {
         pending_ = adaptor;
         return 0;
     }
-    int SubmitIOV(NofSegmentHandle *, const std::vector<NofBuffer> &buffers,
+    int SubmitIOV(NofSegmentHandle *, const std::shared_ptr<const NofSgl> &sgl,
                   uint64_t, uint64_t bytes, NofIOOp op, NofIOAdaptor *adaptor,
                   size_t buffer_offset) override {
         if (!vector_io || pending_ || op != NofIOOp::kWrite ||
             bytes != storage.size() || buffer_offset != 0 ||
-            buffers.size() != 2 || buffers[0].size != bytes / 2 ||
-            buffers[1].size != bytes / 2)
+            !sgl || sgl->BufferCount() != 2)
             return -EINVAL;
-        std::memcpy(storage.data(), buffers[0].data, buffers[0].size);
-        std::memcpy(storage.data() + buffers[0].size, buffers[1].data,
-                    buffers[1].size);
+        NofSglCursor cursor(sgl, buffer_offset, bytes);
+        cursor.Reset(0);
+        void *first = nullptr, *second = nullptr;
+        uint32_t first_size = 0, second_size = 0;
+        if (cursor.Next(&first, &first_size) != 0 || first_size != bytes / 2 ||
+            cursor.Next(&second, &second_size) != 0 || second_size != bytes / 2)
+            return -EINVAL;
+        std::memcpy(storage.data(), first, first_size);
+        std::memcpy(storage.data() + first_size, second, second_size);
         ++vector_writes;
         pending_ = adaptor;
         return 0;
@@ -1055,19 +1060,20 @@ TEST(AscendNofHostBuffersTest, NonSglBackendRequiresContiguousHostSlices) {
 void CheckNoFHostBufferRoundTrip() {
     testing::InProcMaster master;
     ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    auto initiator = std::make_shared<HostRoundTripInitiator>();
     NoFSegment segment;
     segment.id = generate_uuid();
     segment.name = "mock-ssd";
     segment.base = 0;
     segment.size = 16 << 20;
     segment.te_endpoint = "mock-nof-endpoint";
+    segment.block_size = initiator->GetBlockSize(nullptr);
     ASSERT_TRUE(master.service()
                     ->MountNoFSegment(segment, generate_uuid())
                     .has_value());
 
     alignas(4096) std::array<char, 4096> source{}, destination{};
     source.fill('x');
-    auto initiator = std::make_shared<HostRoundTripInitiator>();
     initiator->source = source.data();
     initiator->destination = destination.data();
     struct FactoryReset {

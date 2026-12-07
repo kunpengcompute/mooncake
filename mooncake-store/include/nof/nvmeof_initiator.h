@@ -143,17 +143,23 @@ class NVMeoFInitiator {
         return -ENOTSUP;
     }
 
-    // Submit a byte range across discontiguous caller-owned buffers. The
-    // buffers and adaptor remain valid until completion. Simple backends can
-    // use this default for one buffer; SGL backends override it.
+    // Prepare one layout for all sub-I/Os of the same object, before enqueue.
+    virtual std::shared_ptr<const NofSgl> PrepareIOV(
+        std::span<const NofBuffer> buffers) {
+        return NofSgl::Create(buffers);
+    }
+
+    // Submit a range from the prepared layout. The payload buffers and adaptor
+    // remain valid until completion. Simple backends support a single buffer.
     virtual int SubmitIOV(NofSegmentHandle* handle,
-                          const std::vector<NofBuffer>& buffers,
+                          const std::shared_ptr<const NofSgl>& sgl,
                           uint64_t byte_offset, uint64_t byte_length,
                           NofIOOp op, NofIOAdaptor* adaptor,
                           size_t buffer_offset = 0) {
-        if (buffers.size() != 1) return -ENOTSUP;
-        const auto& buffer = buffers.front();
-        if (!buffer.data || buffer_offset > buffer.size ||
+        if (!sgl) return -EINVAL;
+        if (sgl->BufferCount() != 1) return -ENOTSUP;
+        const auto& buffer = sgl->FirstBuffer();
+        if (buffer_offset > buffer.size ||
             byte_length > buffer.size - buffer_offset)
             return -EINVAL;
         return SubmitIO(handle, static_cast<char*>(buffer.data) + buffer_offset,

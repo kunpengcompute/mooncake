@@ -30,6 +30,7 @@ For a complete deployment guide with step-by-step instructions, see:
 
 vllmv1-lmcache-integration
 vllmv1-lmcache-mp-integration
+../../a5-prefill-kvcache-offload-feature-guide
 :::
 
 ## Performance Benchmarking and Results

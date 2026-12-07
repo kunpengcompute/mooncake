@@ -26,24 +26,22 @@ TEST(ParameterPlaneSupport, AlignedAllocationsAreBoundedAndReusable) {
 }
 TEST(ParameterPlaneSupport, VectorCursorResetsInsideSliceAndClipsRequest) {
     char a[8]{}, b[16]{};
-    NofSglCursor cursor;
-    cursor.buffers = {{a, sizeof(a)}, {b, sizeof(b)}};
-    cursor.start = 4;
-    cursor.length = 12;
+    const NofBuffer buffers[] = {{a, sizeof(a)}, {b, sizeof(b)}};
+    NofSglCursor cursor(NofSgl::Create(buffers), 4, 12);
     cursor.Reset(0);
     void* ptr = nullptr;
     uint32_t length = 0;
     ASSERT_EQ(cursor.Next(&ptr, &length), 0);
     EXPECT_EQ(ptr, a + 4);
-    EXPECT_EQ(length, 4);
+    EXPECT_EQ(length, 4u);
     ASSERT_EQ(cursor.Next(&ptr, &length), 0);
     EXPECT_EQ(ptr, b);
-    EXPECT_EQ(length, 8);
+    EXPECT_EQ(length, 8u);
     EXPECT_NE(cursor.Next(&ptr, &length), 0);
     cursor.Reset(6);
     ASSERT_EQ(cursor.Next(&ptr, &length), 0);
     EXPECT_EQ(ptr, b + 2);
-    EXPECT_EQ(length, 6);
+    EXPECT_EQ(length, 6u);
 }
 TEST(ParameterPlaneSupport, ClientFlagDoesNotChangeMasterWireFields) {
     ReplicateConfig config;

@@ -637,6 +637,36 @@ TEST_F(MasterServiceTest, PutStartRoundsNoFAllocationButKeepsObjectSize) {
     EXPECT_EQ(descriptor.buffer_descriptor.size_, 1536u);
 }
 
+TEST_F(MasterServiceTest, NofStagingCoverageRejectsOverflowAndPoolExhaustion) {
+    MasterService service(MasterServiceConfig::builder()
+                              .set_memory_allocator(BufferAllocatorType::OFFSET)
+                              .build());
+    const auto owner = generate_uuid();
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.nof_replica_num = 1;
+    const auto& tenant = TenantId::Default();
+    auto unavailable =
+        service.PutStart(owner, "no-namespace", tenant, 4096, config);
+    ASSERT_FALSE(unavailable);
+    EXPECT_EQ(unavailable.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+
+    auto segment = MakeNoFSegment();
+    segment.block_size = 4096;
+    ASSERT_TRUE(service.MountNoFSegment(segment, owner));
+    auto overflow =
+        service.PutStart(owner, "rounding-overflow", tenant,
+                         std::numeric_limits<uint64_t>::max(), config);
+    ASSERT_FALSE(overflow);
+    EXPECT_EQ(overflow.error(), ErrorCode::INVALID_PARAMS);
+
+    auto no_space = service.PutStart(owner, "rounded-out-of-space", tenant,
+                                     segment.size + 1, config);
+    ASSERT_FALSE(no_space);
+    EXPECT_EQ(no_space.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_FALSE(service.GetReplicaList("rounded-out-of-space", tenant));
+}
+
 TEST_F(MasterServiceTest, PutEndAllCompletesMemoryAndNoFReplicas) {
     std::unique_ptr<MasterService> service_(new MasterService());
     [[maybe_unused]] const auto mem_context = PrepareSimpleSegment(*service_);

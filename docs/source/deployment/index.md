@@ -23,4 +23,5 @@ Kubernetes environments.
 | [SGLang](integrations/sglang/index) | Deploy PD disaggregation and HiCache L3 storage with Mooncake. |
 | [vLLM](integrations/vllm/index) | Deploy disaggregated prefill/decode and shared KV cache storage. |
 | [LMCache](integrations/lmcache/index) | Use Mooncake as a distributed storage backend for LMCache. |
+| [A5 Parameter-Plane Prefill KV Cache Offload](a5-prefill-kvcache-offload-feature-guide) | Deploy LMCache and Mooncake on Ascend A5 and verify direct SSD reads into NPU memory, host staging, and prefill/decode handoff. |
 | [LMDeploy](integrations/lmdeploy) | Configure Mooncake as the PD disaggregation backend for LMDeploy. |

@@ -6,6 +6,7 @@
 // (issue #2516).
 
 #include "replica_selection.h"
+#include "nof_read_failover.h"
 #include "client_service.h"
 #include "topology.h"
 #include "transfer_engine.h"
@@ -78,6 +79,65 @@ Replica::Descriptor MakeDfs(const std::string& path) {
     d.descriptor_variant = DistributedFSDescriptor{path, 0, 1024, 4096, 0};
     d.status = ReplicaStatus::COMPLETE;
     return d;
+}
+
+TEST(NofReadFailover, RetriesOnlyFailedKeysAndPreservesMetadata) {
+    auto first = MakeNoF("ssd1");
+    auto second = MakeNoF("ssd2");
+    auto third = MakeNoF("ssd3");
+    auto incomplete = MakeNoF("offline", ReplicaStatus::PROCESSING);
+    first.id = 1;
+    second.id = 2;
+    third.id = 3;
+    incomplete.id = 4;
+    auto lease = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+    QueryResult source({first, incomplete, MakeDisk("file"), second, third},
+                       lease, 42, "tenant");
+    std::vector<QueryResult> selected(3, QueryResult({first}, lease));
+    std::vector<tl::expected<void, ErrorCode>> results(3);
+    results[0] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
+    results[2] = tl::unexpected(ErrorCode::CHECKSUM_MISMATCH);
+    size_t calls = 0;
+    RetryFailedNofReads(
+        results, selected, [&](size_t) { return &source; },
+        [&](const auto& indices, const auto& queries) {
+            ++calls;
+            EXPECT_EQ(indices, calls == 1 ? std::vector<size_t>({0, 2})
+                                          : std::vector<size_t>({2}));
+            for (const auto& qr : queries) {
+                EXPECT_EQ(qr.replicas.size(), 1u);
+                EXPECT_EQ(qr.replicas.front().id, calls + 1);
+                EXPECT_EQ(qr.lease_timeout, lease);
+                EXPECT_EQ(qr.object_checksum, source.object_checksum);
+                EXPECT_EQ(qr.resolved_tenant_id, source.resolved_tenant_id);
+            }
+            std::vector<tl::expected<void, ErrorCode>> r(indices.size());
+            r.back() = tl::unexpected(ErrorCode::TRANSFER_FAIL);
+            return r;
+        });
+    EXPECT_EQ(calls, 2u);
+    EXPECT_TRUE(results[0]);
+    EXPECT_TRUE(results[1]);
+    EXPECT_EQ(results[2].error(), ErrorCode::TRANSFER_FAIL);
+}
+
+TEST(NofReadFailover, NeverSubmitsExpiredOrSingleReplicaRead) {
+    auto first = MakeNoF("ssd1");
+    auto second = MakeNoF("ssd2");
+    second.id = first.id + 1;
+    const auto expired = std::chrono::steady_clock::now();
+    std::vector<QueryResult> selected(2, QueryResult({first}, expired));
+    QueryResult source({first, second}, expired);
+    std::vector<tl::expected<void, ErrorCode>> results(
+        2, tl::unexpected(ErrorCode::TRANSFER_FAIL));
+    RetryFailedNofReads(
+        results, selected, [&](size_t i) { return i ? &selected[i] : &source; },
+        [](const auto&, const auto&) {
+            ADD_FAILURE() << "unexpected NoF read";
+            return std::vector<tl::expected<void, ErrorCode>>{};
+        });
+    EXPECT_EQ(results[0].error(), ErrorCode::LEASE_EXPIRED);
+    EXPECT_EQ(results[1].error(), ErrorCode::TRANSFER_FAIL);
 }
 
 // Restore the environment and injected scorer between tests. The cached

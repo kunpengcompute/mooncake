@@ -250,5 +250,45 @@ TEST_F(AscendRegistrationTest, FailedPdInvalidationRetainsMrUntilRetry) {
               0);
     EXPECT_EQ(mr_registers, 2);
 }
+
+TEST_F(AscendRegistrationTest, RejectsInvalidMrLookupsWithoutRegistering) {
+    ASSERT_EQ(plane.RegisterRegion(memory.data(), memory.size()), 0);
+    ibv_mr* mr = nullptr;
+    EXPECT_EQ(plane.GetOrCreateMr(nullptr, memory.data(), 1,
+                                  IBV_ACCESS_LOCAL_WRITE, &mr),
+              -EINVAL);
+    EXPECT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 1,
+                                  IBV_ACCESS_LOCAL_WRITE, nullptr),
+              -EINVAL);
+    EXPECT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 0,
+                                  IBV_ACCESS_LOCAL_WRITE, &mr),
+              -EINVAL);
+    EXPECT_EQ(plane.GetOrCreateMr(&pd, memory.data() + memory.size() - 1, 2,
+                                  IBV_ACCESS_LOCAL_WRITE, &mr),
+              -ENOENT);
+    EXPECT_EQ(mr, nullptr);
+    EXPECT_EQ(mr_registers, 0);
+}
+
+TEST_F(AscendRegistrationTest, CrossWindowRequestRegistersEntireSpan) {
+    ASSERT_EQ(plane.RegisterRegion(memory.data(), memory.size()), 0);
+    auto* address = memory.data() + 4096 - 64;
+    ibv_mr *crossing = nullptr, *again = nullptr, *adjacent = nullptr;
+    ASSERT_EQ(plane.GetOrCreateMr(&pd, address, 128, IBV_ACCESS_LOCAL_WRITE,
+                                  &crossing),
+              0);
+    ASSERT_NE(crossing, nullptr);
+    EXPECT_EQ(crossing->addr, address);
+    EXPECT_EQ(crossing->length, 128u);
+    ASSERT_EQ(plane.GetOrCreateMr(&pd, address, 128, IBV_ACCESS_LOCAL_WRITE,
+                                  &again),
+              0);
+    EXPECT_EQ(crossing, again);
+    ASSERT_EQ(plane.GetOrCreateMr(&pd, memory.data() + 4096, 128,
+                                  IBV_ACCESS_LOCAL_WRITE, &adjacent),
+              0);
+    EXPECT_NE(adjacent, crossing);
+    EXPECT_EQ(mr_registers, 2);
+}
 }  // namespace
 }  // namespace mooncake

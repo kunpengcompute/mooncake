@@ -5,6 +5,9 @@
 #include <cerrno>
 #include <thread>
 #include <vector>
+#include "error.h"
+#include "rdma_test_peers.h"
+#include "transfer_metadata.h"
 #include "transport/rdma_transport/ascend_parameter_plane.h"
 
 namespace {
@@ -78,6 +81,7 @@ class AscendParameterPlaneTestPeer {
         plane.initialization_result_ = 0;
         plane.enabled_ = true;
         plane.device_.logical_device_id = 7;
+        plane.device_.physical_device_id = 7;
     }
 };
 namespace {
@@ -357,6 +361,80 @@ TEST_F(AscendRegistrationTest, ShutdownReleasesAllMrsAndDisablesRegistration) {
     plane.Shutdown();
     EXPECT_EQ(mr_unregisters, 2);
     EXPECT_EQ(ub_unregisters, 1);
+}
+
+TEST_F(AscendRegistrationTest, RdmaContextBorrowsUbMrAndReportsCreationFailure) {
+    ASSERT_EQ(plane.RegisterRegion(memory.data(), memory.size()), 0);
+    RdmaTransport transport;
+    RdmaTransportTestPeer::bindMetadata(
+        transport, std::make_shared<TransferMetadata>(P2PHANDSHAKE),
+        "ascend-mr-test");
+    RdmaContext rdma(transport, "mock-rdma");
+    RdmaContextTestPeer::bindProtectionDomain(rdma, &pd);
+    DmabufExport export_info{};
+
+    fail_register_mr = true;
+    EXPECT_EQ(rdma.registerMemoryRegion(memory.data(), 512,
+                                         IBV_ACCESS_LOCAL_WRITE, export_info),
+              ERR_CONTEXT);
+    EXPECT_FALSE(RdmaContextTestPeer::hasMemoryRegion(rdma, memory.data()));
+
+    fail_register_mr = false;
+    ASSERT_EQ(rdma.registerMemoryRegion(memory.data(), 512,
+                                         IBV_ACCESS_LOCAL_WRITE, export_info),
+              0);
+    ibv_mr* mr = nullptr;
+    ASSERT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 512,
+                                  IBV_ACCESS_LOCAL_WRITE, &mr),
+              0);
+    ASSERT_NE(mr, nullptr);
+    EXPECT_EQ(rdma.rkey(memory.data()), mr->rkey);
+    EXPECT_EQ(mr_registers, 1);
+
+    ASSERT_EQ(rdma.unregisterMemoryRegion(memory.data()), 0);
+    EXPECT_FALSE(RdmaContextTestPeer::hasMemoryRegion(rdma, memory.data()));
+    EXPECT_EQ(mr_unregisters, 0);
+    ASSERT_EQ(plane.UnregisterRegion(memory.data()), 0);
+    EXPECT_EQ(mr_unregisters, 1);
+}
+
+TEST_F(AscendRegistrationTest, RdmaTransportRetriesUbCleanupAfterMetadataRemoval) {
+    auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+    auto segment = std::make_shared<TransferMetadata::SegmentDesc>();
+    const std::string name = "ascend-ub-registration-test";
+    segment->name = name;
+    segment->protocol = "rdma";
+    ASSERT_EQ(metadata->addLocalSegment(LOCAL_SEGMENT_ID, name, std::move(segment)),
+              0);
+    RdmaTransport transport;
+    RdmaTransportTestPeer::bindMetadata(transport, metadata, name);
+
+    fail_register_ub = true;
+    EXPECT_EQ(transport.registerLocalMemory(memory.data(), 512, "cpu", true,
+                                            false),
+              ERR_CONTEXT);
+    EXPECT_FALSE(plane.Contains(memory.data(), 512));
+
+    fail_register_ub = false;
+    ASSERT_EQ(transport.registerLocalMemory(memory.data(), 512, "cpu", true,
+                                            false),
+              0);
+    ASSERT_TRUE(plane.Contains(memory.data(), 512));
+    const auto local = metadata->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_NE(local, nullptr);
+    ASSERT_EQ(local->buffers.size(), 1u);
+    EXPECT_EQ(local->buffers.front().name, "npu:7");
+    fail_unregister_ub = true;
+    EXPECT_EQ(transport.unregisterLocalMemory(memory.data(), false), -EIO);
+    EXPECT_TRUE(plane.Contains(memory.data(), 512));
+
+    fail_unregister_ub = false;
+    EXPECT_EQ(transport.unregisterLocalMemory(memory.data(), false), 0);
+    EXPECT_FALSE(plane.Contains(memory.data(), 512));
+    EXPECT_EQ(ub_unregisters, 2);
+    EXPECT_EQ(transport.unregisterLocalMemory(memory.data(), false),
+              ERR_ADDRESS_NOT_REGISTERED);
+    EXPECT_EQ(ub_unregisters, 2);
 }
 }  // namespace
 }  // namespace mooncake

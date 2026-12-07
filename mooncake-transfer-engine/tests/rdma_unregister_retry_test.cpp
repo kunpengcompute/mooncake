@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 
 #include <sys/mman.h>
@@ -32,6 +33,7 @@
 #include "rdma_test_peers.h"
 #include "transfer_engine_impl.h"
 #include "transfer_metadata.h"
+#include "topology.h"
 #include "transport/rdma_transport/rdma_context.h"
 #include "transport/rdma_transport/rdma_transport.h"
 
@@ -81,6 +83,48 @@ class TransferEngineImplTestPeer {
 }  // namespace mooncake
 
 namespace {
+
+#if GTEST_HAS_DEATH_TEST
+TEST(RdmaInstallDeathTest, InvalidAscendConfigStopsBeforeOpeningDevices) {
+    EXPECT_EXIT(
+        {
+            if (setenv("MOONCAKE_CONFIG_PATH", "/dev/null", 1) != 0)
+                std::exit(1);
+            int result;
+            {
+                auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+                auto topology = std::make_shared<Topology>();
+                std::string local_name = "ascend-invalid-config";
+                RdmaTransport transport;
+                result = transport.install(local_name, metadata, topology);
+            }
+            std::exit(result == ERR_INVALID_ARGUMENT ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST(RdmaInstallDeathTest, BracketsIpv6BindAddressAndPreservesPort) {
+    EXPECT_EXIT(
+        {
+            if (unsetenv("MOONCAKE_CONFIG_PATH") != 0 ||
+                setenv("MC_RDMA_BIND_ADDRESS", "2001:db8::17", 1) != 0)
+                std::exit(1);
+            bool valid;
+            {
+                auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+                auto topology = std::make_shared<Topology>();
+                std::string local_name = "127.0.0.1:12345";
+                RdmaTransport transport;
+                const int result = transport.install(local_name, metadata, topology);
+                valid = result == ERR_DEVICE_NOT_FOUND &&
+                        RdmaTransportTestPeer::rdmaServerName(transport) ==
+                            "[2001:db8::17]:12345";
+            }
+            std::exit(valid ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+#endif
 
 class RdmaUnregisterRetryTest : public ::testing::Test {
    protected:

@@ -333,6 +333,18 @@ TEST_F(AscendStoreStagingTest, LocalPoolSlicesNeedNoUserRegistration) {
     EXPECT_EQ(destination, source);
 }
 
+TEST_F(AscendStoreStagingTest, AlignedAllocationRejectsInvalidGeometry) {
+    EXPECT_FALSE(AscendStoreTestPeer::AllocatePoolBuffer(*sender, 0));
+    EXPECT_FALSE(AscendStoreTestPeer::AllocatePoolBuffer(*sender, SIZE_MAX));
+    {
+        auto handle = AscendStoreTestPeer::AllocatePoolBuffer(*sender, 17);
+        ASSERT_TRUE(handle.has_value());
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(handle->ptr()) % 4096, 0u);
+        std::memset(handle->ptr(), 0x5a, 17);
+    }
+    EXPECT_TRUE(AscendStoreTestPeer::PoolIsFree(*sender));
+}
+
 TEST_F(AscendStoreStagingTest, BatchReadSeparatesSmallAndValidDestinations) {
     ASSERT_EQ(sender->batch_put_from({"left", "right"},
                                      {source.data(), source.data()},

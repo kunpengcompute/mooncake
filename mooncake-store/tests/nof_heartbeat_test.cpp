@@ -6,7 +6,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <memory>
+#include <stdexcept>
+#include <string_view>
 #include <thread>
 
 namespace mooncake::test {
@@ -15,6 +18,64 @@ namespace {
 
 constexpr size_t kDefaultNoFSegmentBase = 0x500000000;
 constexpr size_t kDefaultNoFSegmentSize = 1024 * 1024 * 16;
+
+#if GTEST_HAS_DEATH_TEST
+[[noreturn]] void CheckHeartbeatConfig(const char* source_ip, bool enabled,
+                                       int64_t interval, uint32_t timeout,
+                                       uint32_t threshold,
+                                       std::string_view expected_error = {}) {
+    if (setenv("MC_NOF_HEARTBEAT_SRC_IP", source_ip, 1) != 0 ||
+        setenv("MC_NOF_HEARTBEAT_ENABLED", enabled ? "1" : "0", 1) != 0)
+        std::exit(1);
+    try {
+        auto config = MasterServiceConfig::builder()
+                          .set_memory_allocator(BufferAllocatorType::OFFSET)
+                          .set_client_live_ttl_sec(10)
+                          .set_nof_heartbeat_interval_sec(interval)
+                          .set_nof_heartbeat_probe_timeout_ms(timeout)
+                          .set_nof_heartbeat_failures_threshold(threshold)
+                          .build();
+        {
+            MasterService service(config);
+        }
+        std::exit(expected_error.empty() ? 0 : 1);
+    } catch (const std::invalid_argument& error) {
+        std::exit(!expected_error.empty() && expected_error == error.what() ? 0
+                                                                           : 1);
+    }
+}
+
+TEST(NoFHeartbeatConfigDeathTest, AcceptsNumericSourceAddresses) {
+    EXPECT_EXIT(CheckHeartbeatConfig(" 192.0.2.1 ", true, 1, 50, 3),
+                ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(CheckHeartbeatConfig(" 2001:db8::1\t", true, 1, 50, 3),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST(NoFHeartbeatConfigDeathTest, RejectsNonNumericSourceAddress) {
+    EXPECT_EXIT(CheckHeartbeatConfig(
+                    "localhost", true, 1, 50, 3,
+                    "MC_NOF_HEARTBEAT_SRC_IP must be a numeric IP address"),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST(NoFHeartbeatConfigDeathTest, RejectsZeroHeartbeatParametersWhenEnabled) {
+    EXPECT_EXIT(CheckHeartbeatConfig("", true, 0, 50, 3,
+                                     "Invalid nof heartbeat interval"),
+                ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(CheckHeartbeatConfig("", true, 1, 0, 3,
+                                     "Invalid nof heartbeat probe timeout"),
+                ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(CheckHeartbeatConfig("", true, 1, 50, 0,
+                                     "Invalid nof heartbeat failure threshold"),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST(NoFHeartbeatConfigDeathTest, SkipsHeartbeatValidationWhenDisabled) {
+    EXPECT_EXIT(CheckHeartbeatConfig("localhost", false, 0, 0, 0),
+                ::testing::ExitedWithCode(0), "");
+}
+#endif
 
 NoFSegment MakeNoFSegment(std::string name, std::string endpoint,
                           size_t base = kDefaultNoFSegmentBase,

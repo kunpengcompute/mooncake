@@ -15,12 +15,16 @@ bool fail_query_device = false;
 bool fail_register_mr = false;
 bool fail_register_ub = false;
 bool fail_unregister_ub = false;
+bool fail_pointer_query = false;
+bool host_pointer = false;
 int pointer_device = 7;
 }  // namespace
 
 extern "C" aclError aclrtPointerGetAttributes(const void*,
                                               aclrtPtrAttributes* attr) {
-    attr->location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    if (fail_pointer_query) return static_cast<aclError>(1);
+    attr->location.type = host_pointer ? ACL_MEM_LOCATION_TYPE_HOST
+                                      : ACL_MEM_LOCATION_TYPE_DEVICE;
     attr->location.id = pointer_device;
     return ACL_SUCCESS;
 }
@@ -86,6 +90,8 @@ class AscendRegistrationTest : public testing::Test {
         fail_register_mr = false;
         fail_register_ub = false;
         fail_unregister_ub = false;
+        fail_pointer_query = false;
+        host_pointer = false;
         pointer_device = 7;
         pd.context = &context;
         other_pd.context = &context;
@@ -289,6 +295,47 @@ TEST_F(AscendRegistrationTest, CrossWindowRequestRegistersEntireSpan) {
               0);
     EXPECT_NE(adjacent, crossing);
     EXPECT_EQ(mr_registers, 2);
+}
+
+TEST_F(AscendRegistrationTest, RejectsHostPointersAndPointerQueryFailures) {
+    int device = -1;
+    EXPECT_FALSE(plane.IsDeviceMemory(nullptr, &device));
+    host_pointer = true;
+    EXPECT_FALSE(plane.IsDeviceMemory(memory.data(), &device));
+    EXPECT_EQ(plane.RegisterRegion(memory.data(), 512), -EINVAL);
+    host_pointer = false;
+    fail_pointer_query = true;
+    EXPECT_FALSE(plane.IsDeviceMemory(memory.data(), &device));
+    EXPECT_EQ(plane.RegisterRegion(memory.data(), 512), -EINVAL);
+    EXPECT_EQ(device, -1);
+    EXPECT_EQ(ub_registers, 0);
+
+    fail_pointer_query = false;
+    EXPECT_TRUE(plane.IsDeviceMemory(memory.data(), nullptr));
+    EXPECT_TRUE(plane.IsDeviceMemory(memory.data(), &device));
+    EXPECT_EQ(device, pointer_device);
+}
+
+TEST_F(AscendRegistrationTest, ShutdownReleasesAllMrsAndDisablesRegistration) {
+    ASSERT_EQ(plane.RegisterRegion(memory.data(), memory.size()), 0);
+    ASSERT_EQ(plane.RegisterRegion(memory.data(), memory.size()), 0);
+    for (auto* domain : {&pd, &other_pd}) {
+        ibv_mr* mr = nullptr;
+        ASSERT_EQ(plane.GetOrCreateMr(domain, memory.data(), 512,
+                                      IBV_ACCESS_LOCAL_WRITE, &mr),
+                  0);
+        EXPECT_NE(mr, nullptr);
+    }
+
+    plane.Shutdown();
+    EXPECT_FALSE(plane.IsEnabled());
+    EXPECT_FALSE(plane.Contains(memory.data(), 512));
+    EXPECT_EQ(mr_unregisters, 2);
+    EXPECT_EQ(ub_unregisters, 1);
+    EXPECT_EQ(plane.RegisterRegion(memory.data(), 512), -ENOTSUP);
+    plane.Shutdown();
+    EXPECT_EQ(mr_unregisters, 2);
+    EXPECT_EQ(ub_unregisters, 1);
 }
 }  // namespace
 }  // namespace mooncake

@@ -51,6 +51,37 @@ TEST(SpdkInitiatorTest, InvalidArgumentsDoNotRequireAnSpdkEnvironment) {
     EXPECT_EQ(capabilities.dma_alignment, 4u);
 }
 
+TEST(SpdkInitiatorTest, ControllerKeySeparatesSourceAddressesButNotNamespaces) {
+    const std::string endpoint =
+        "trtype:RDMA adrfam:IPv4 traddr:192.0.2.10 trsvcid:4420 "
+        "subnqn:nqn.2016-06.io.spdk:cnode1";
+    SpdkInitiator automatic;
+    SpdkInitiator first("192.0.2.11");
+    SpdkInitiator second("192.0.2.12");
+    const auto first_key = first.GetControllerKey(endpoint + " ns:1");
+    const auto second_key = second.GetControllerKey(endpoint + " ns:1");
+    ASSERT_FALSE(first_key.empty());
+    ASSERT_FALSE(second_key.empty());
+    EXPECT_EQ(first_key, first.GetControllerKey(endpoint + " ns:2"));
+    EXPECT_NE(first_key, second_key);
+    EXPECT_NE(first_key, automatic.GetControllerKey(endpoint + " ns:1"));
+    EXPECT_TRUE(first.GetControllerKey(endpoint + " ns:invalid").empty());
+}
+
+TEST(SpdkInitiatorTest, UnknownControllerAndMissingHandleAreSafe) {
+    SpdkInitiator initiator("192.0.2.11");
+    const std::string endpoint =
+        "trtype:RDMA adrfam:IPv4 traddr:192.0.2.10 trsvcid:4420 "
+        "subnqn:nqn.2016-06.io.spdk:cnode1 ns:1";
+    ASSERT_FALSE(initiator.GetControllerKey(endpoint).empty());
+    EXPECT_TRUE(initiator.GetActiveNamespaces(endpoint).empty());
+    initiator.InvalidateController(endpoint);
+    initiator.CloseSegment(endpoint);
+    EXPECT_TRUE(initiator.GetActiveNamespaces(endpoint).empty());
+    EXPECT_EQ(initiator.PollAdminCompletions(nullptr), -ENXIO);
+    EXPECT_TRUE(initiator.AbortSegment(nullptr));
+}
+
 TEST(SpdkInitiatorTest, WritePaddingIsZeroAndReadSlotsAreExclusive) {
     SpdkInitiator initiator;
     void *write = nullptr, *first_read = nullptr, *second_read = nullptr;

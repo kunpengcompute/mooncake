@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <mutex>
@@ -46,6 +47,22 @@ class AscendStoreTestPeer {
     }
     static ErrorCode CleanupNoFRegistrations(RealClient &client) {
         return client.CleanupNofRegisteredBuffers();
+    }
+    static ErrorCode RegisterLocalPoolForNoF(RealClient &client) {
+        auto &pool = *client.client_buffer_allocator_;
+        const auto result =
+            client.nof_runtime_.initiator->RegisterHostPool(pool.getBase(),
+                                                           pool.size());
+        client.local_buffer_nof_registered_ = result == ErrorCode::OK;
+        return result;
+    }
+    static bool CanReadMemoryDirectly(RealClient &client, void *buffer,
+                                      size_t size) {
+        Replica::Descriptor replica{};
+        MemoryDescriptor memory{};
+        memory.buffer_descriptor.protocol_ = "nvlink";
+        replica.descriptor_variant = std::move(memory);
+        return client.can_use_direct_memory_read(replica, buffer, size);
     }
 };
 namespace {
@@ -135,6 +152,24 @@ class RegistrationProbe : public NVMeoFInitiator {
 };
 FakeAscend fake;
 device::AcceleratorDeviceRegistrar registration(fake);
+
+#if GTEST_HAS_DEATH_TEST
+TEST(AscendStoreSetupDeathTest, RejectsMalformedRouteBeforeConnecting) {
+    EXPECT_EXIT(
+        {
+            if (setenv("MOONCAKE_CONFIG_PATH", "/dev/null", 1) != 0 ||
+                setenv("MC_STORE_NOF_HOST_STAGING", "0", 1) != 0)
+                std::exit(1);
+            auto client = RealClient::create();
+            const int result = client->setup_real(
+                "127.0.0.1", "P2PHANDSHAKE", 0, 0, "rdma", "", "127.0.0.1:1");
+            client.reset();
+            std::exit(result == static_cast<int>(ErrorCode::INVALID_PARAMS) ? 0
+                                                                           : 1);
+        },
+        ::testing::ExitedWithCode(0), "Cannot read Mooncake config");
+}
+#endif
 
 class AscendStoreStagingTest : public ::testing::Test {
    protected:
@@ -404,6 +439,13 @@ TEST_F(AscendStoreStagingTest, RangeReadRequiresWholeObjectAtZeroOffsets) {
     EXPECT_EQ(destination, source);
 }
 
+TEST_F(AscendStoreStagingTest, StagingDisablesOtherwiseDirectMemoryReads) {
+    EXPECT_TRUE(AscendStoreTestPeer::CanReadMemoryDirectly(
+        *receiver, destination.data(), destination.size()));
+    EXPECT_FALSE(AscendStoreTestPeer::CanReadMemoryDirectly(
+        *sender, destination.data(), destination.size()));
+}
+
 TEST_F(AscendStoreStagingTest, UnregisterWaitsForActiveWrite) {
     std::promise<void> entered, release;
     fake.copy_release = release.get_future().share();
@@ -571,6 +613,26 @@ TEST_F(AscendStoreStagingTest, TeardownReportsUnconfirmedNoFCleanup) {
 
     EXPECT_EQ(sender->tearDownAll(), static_cast<int>(ErrorCode::INTERNAL_ERROR));
     EXPECT_EQ(probe->unregisters, 1);
+    EXPECT_EQ(sender->tearDownAll(), static_cast<int>(ErrorCode::INTERNAL_ERROR));
+    EXPECT_EQ(probe->unregisters, 1);
+    EXPECT_EQ(sender->setup_real("127.0.0.1", "P2PHANDSHAKE", 0, 64 << 10,
+                                 "tcp", "", master.master_address()),
+              static_cast<int>(ErrorCode::INTERNAL_ERROR));
+}
+
+TEST_F(AscendStoreStagingTest, TeardownReleasesRegisteredLocalNoFPool) {
+    for (auto *ptr : {source.data(), destination.data(), second.data()})
+        ASSERT_EQ(sender->unregister_buffer(ptr), 0);
+    auto probe = std::make_shared<RegistrationProbe>();
+    AscendStoreTestPeer::EnableDirect(*sender, probe);
+    ASSERT_EQ(AscendStoreTestPeer::RegisterLocalPoolForNoF(*sender),
+              ErrorCode::OK);
+    ASSERT_EQ(probe->host_pool_registrations, 1);
+
+    EXPECT_EQ(sender->tearDownAll(), 0);
+    EXPECT_EQ(probe->unregisters, 1);
+    EXPECT_EQ(sender->tearDownAll(), 0);
+    EXPECT_EQ(probe->unregisters, 1);
 }
 
 TEST_F(AscendStoreStagingTest, NoFHostModeRejectsUnregisteredDeviceBuffers) {
@@ -596,6 +658,7 @@ class HostRoundTripInitiator final : public RegistrationProbe {
     bool vector_io{false};
     int vector_writes{0};
     bool fail_open{false};
+    bool fail_read{false};
 
     NofCapabilities GetCapabilities() const override {
         return {.supports_sgl = vector_io};
@@ -611,6 +674,7 @@ class HostRoundTripInitiator final : public RegistrationProbe {
         if (op == NofIOOp::kWrite && buffer == source) {
             std::memcpy(storage.data(), buffer, bytes);
         } else if (op == NofIOOp::kRead && buffer == destination) {
+            if (fail_read) return -EIO;
             std::memcpy(buffer, storage.data(), bytes);
         } else {
             return -EINVAL;
@@ -804,6 +868,13 @@ TEST(AscendNofHostBuffersTest, ReusesRegisteredBuffersWithoutStaging) {
     ASSERT_EQ(client->batch_put_from({"kv"}, {source.data()}, {source.size()},
                                      config),
               std::vector<int>{0});
+    initiator->fail_read = true;
+    auto failed = client->batch_get_into({"kv"}, {destination.data()},
+                                         {destination.size()});
+    ASSERT_EQ(failed.size(), 1u);
+    EXPECT_LT(failed.front(), 0);
+    EXPECT_EQ(destination.front(), '\0');
+    initiator->fail_read = false;
     ASSERT_EQ(client->batch_get_into({"kv"}, {destination.data()},
                                      {destination.size()}),
               std::vector<int64_t>{4096});

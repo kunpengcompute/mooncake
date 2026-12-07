@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <thread>
 #include <vector>
+#include "config.h"
 #include "error.h"
 #include "rdma_test_peers.h"
 #include "transfer_metadata.h"
@@ -17,6 +18,7 @@ std::atomic<bool> fail_deregister{false};
 bool fail_query_device = false;
 uint64_t queried_max_mr_size = 4096;
 bool fail_register_mr = false;
+void* fail_mr_at = nullptr;
 bool fail_register_ub = false;
 bool fail_unregister_ub = false;
 bool fail_pointer_query = false;
@@ -47,7 +49,7 @@ extern "C" int __wrap_ibv_query_device(ibv_context*, ibv_device_attr* attr) {
 }
 extern "C" ibv_mr* __wrap_ibv_reg_mr(ibv_pd* pd, void* addr, size_t length,
                                      int) {
-    if (fail_register_mr) {
+    if (fail_register_mr || addr == fail_mr_at) {
         errno = ENOMEM;
         return nullptr;
     }
@@ -94,6 +96,7 @@ class AscendRegistrationTest : public testing::Test {
         fail_query_device = false;
         queried_max_mr_size = 4096;
         fail_register_mr = false;
+        fail_mr_at = nullptr;
         fail_register_ub = false;
         fail_unregister_ub = false;
         fail_pointer_query = false;
@@ -111,6 +114,33 @@ class AscendRegistrationTest : public testing::Test {
     std::array<char, 8192> memory{};
     ibv_context context{};
     ibv_pd pd{}, other_pd{};
+};
+
+class AscendRdmaTransportTest : public AscendRegistrationTest {
+   protected:
+    void SetUp() override {
+        AscendRegistrationTest::SetUp();
+        previous_mr_limit = globalConfig().max_mr_size;
+        globalConfig().max_mr_size = 4096;
+        auto segment = std::make_shared<TransferMetadata::SegmentDesc>();
+        const std::string name = "ascend-ub-registration-test";
+        segment->name = name;
+        segment->protocol = "rdma";
+        RdmaTransportTestPeer::bindMetadata(transport, metadata, name);
+        ASSERT_EQ(metadata->addLocalSegment(LOCAL_SEGMENT_ID, name,
+                                             std::move(segment)),
+                  0);
+    }
+
+    void TearDown() override {
+        globalConfig().max_mr_size = previous_mr_limit;
+        AscendRegistrationTest::TearDown();
+    }
+
+    std::shared_ptr<TransferMetadata> metadata =
+        std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+    RdmaTransport transport;
+    uint64_t previous_mr_limit{};
 };
 
 TEST_F(AscendRegistrationTest, SharedUbReferenceAndPerPdMrCache) {
@@ -398,17 +428,7 @@ TEST_F(AscendRegistrationTest, RdmaContextBorrowsUbMrAndReportsCreationFailure) 
     EXPECT_EQ(mr_unregisters, 1);
 }
 
-TEST_F(AscendRegistrationTest, RdmaTransportRetriesUbCleanupAfterMetadataRemoval) {
-    auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
-    auto segment = std::make_shared<TransferMetadata::SegmentDesc>();
-    const std::string name = "ascend-ub-registration-test";
-    segment->name = name;
-    segment->protocol = "rdma";
-    ASSERT_EQ(metadata->addLocalSegment(LOCAL_SEGMENT_ID, name, std::move(segment)),
-              0);
-    RdmaTransport transport;
-    RdmaTransportTestPeer::bindMetadata(transport, metadata, name);
-
+TEST_F(AscendRdmaTransportTest, RetriesUbCleanupAfterMetadataRemoval) {
     fail_register_ub = true;
     EXPECT_EQ(transport.registerLocalMemory(memory.data(), 512, "cpu", true,
                                             false),
@@ -435,6 +455,74 @@ TEST_F(AscendRegistrationTest, RdmaTransportRetriesUbCleanupAfterMetadataRemoval
     EXPECT_EQ(transport.unregisterLocalMemory(memory.data(), false),
               ERR_ADDRESS_NOT_REGISTERED);
     EXPECT_EQ(ub_unregisters, 2);
+}
+
+TEST_F(AscendRdmaTransportTest, RollsBackUbRegistrationWhenSecondChunkFails) {
+    auto rdma = std::make_shared<RdmaContext>(transport, "mock-rdma");
+    RdmaContextTestPeer::bindProtectionDomain(*rdma, &pd);
+    RdmaTransportTestPeer::addContext(transport, rdma);
+    fail_mr_at = memory.data() + 4096;
+
+    EXPECT_NE(transport.registerLocalMemory(memory.data(), memory.size(), "cpu",
+                                            true, false),
+              0);
+    EXPECT_FALSE(plane.Contains(memory.data(), 512));
+    EXPECT_FALSE(RdmaContextTestPeer::hasMemoryRegion(*rdma, memory.data()));
+    EXPECT_TRUE(metadata->getSegmentDescByID(LOCAL_SEGMENT_ID)->buffers.empty());
+    EXPECT_EQ(ub_registers, 1);
+    EXPECT_EQ(ub_unregisters, 1);
+    EXPECT_EQ(mr_registers, 1);
+    EXPECT_EQ(mr_unregisters, 1);
+
+    fail_mr_at = nullptr;
+    ASSERT_EQ(transport.registerLocalMemory(memory.data(), memory.size(), "cpu",
+                                            true, false),
+              0);
+    EXPECT_EQ(transport.unregisterLocalMemory(memory.data(), false), 0);
+    EXPECT_EQ(mr_registers, 3);
+    EXPECT_EQ(mr_unregisters, 3);
+    EXPECT_EQ(ub_unregisters, 2);
+}
+
+TEST_F(AscendRdmaTransportTest, ChunkedUbCleanupKeepsRegistrationUntilRetry) {
+    auto rdma = std::make_shared<RdmaContext>(transport, "mock-rdma");
+    RdmaContextTestPeer::bindProtectionDomain(*rdma, &pd);
+    RdmaTransportTestPeer::addContext(transport, rdma);
+
+    ASSERT_EQ(transport.registerLocalMemory(memory.data(), memory.size(), "cpu",
+                                            true, false),
+              0);
+    const auto local = metadata->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_NE(local, nullptr);
+    ASSERT_EQ(local->buffers.size(), 2u);
+    EXPECT_EQ(ub_registers, 1);
+    EXPECT_EQ(mr_registers, 2);
+
+    fail_unregister_ub = true;
+    EXPECT_EQ(transport.unregisterLocalMemory(memory.data(), false), -EIO);
+    EXPECT_TRUE(plane.Contains(memory.data(), memory.size()));
+    EXPECT_FALSE(RdmaContextTestPeer::hasMemoryRegion(*rdma, memory.data()));
+    EXPECT_EQ(mr_unregisters, 2);
+    fail_unregister_ub = false;
+    ASSERT_EQ(transport.unregisterLocalMemory(memory.data(), false), 0);
+    EXPECT_FALSE(plane.Contains(memory.data(), memory.size()));
+    EXPECT_EQ(ub_unregisters, 2);
+    EXPECT_EQ(mr_unregisters, 2);
+}
+
+TEST_F(AscendRdmaTransportTest, UnregisterDoesNotReleaseOtherUbOwner) {
+    ASSERT_EQ(plane.RegisterRegion(memory.data(), memory.size()), 0);
+    ASSERT_EQ(transport.registerLocalMemory(memory.data(), memory.size(), "cpu",
+                                            true, false),
+              0);
+    EXPECT_EQ(ub_registers, 1);
+    ASSERT_EQ(transport.unregisterLocalMemory(memory.data(), false), 0);
+    EXPECT_TRUE(plane.Contains(memory.data(), memory.size()));
+    EXPECT_EQ(ub_unregisters, 0);
+
+    ASSERT_EQ(plane.UnregisterRegion(memory.data()), 0);
+    EXPECT_FALSE(plane.Contains(memory.data(), memory.size()));
+    EXPECT_EQ(ub_unregisters, 1);
 }
 }  // namespace
 }  // namespace mooncake

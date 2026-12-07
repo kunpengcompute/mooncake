@@ -5,6 +5,7 @@
 
 #include "ascii_string.h"
 #include "allocator.h"
+#include "integer_parser.h"
 #include "segment.h"
 #include "nof/nof_runtime.h"
 
@@ -12,7 +13,6 @@
 #include <algorithm>
 #include <cassert>
 #include <charconv>
-#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -77,18 +77,18 @@ bool ParseEnvSize(const char* name, size_t* out) {
         return false;
     }
 
-    char* end_ptr = nullptr;
-    errno = 0;
-    unsigned long long parsed = std::strtoull(value, &end_ptr, 10);
-    if (errno != 0 || end_ptr == value ||
-        (end_ptr != nullptr && *end_ptr != '\0') ||
-        parsed > std::numeric_limits<size_t>::max()) {
+    // Keep accepting leading whitespace and a single '+' on replica counts.
+    const char* first = value;
+    while (IsAsciiWhitespace(*first)) ++first;
+    const auto parsed =
+        TryParseInteger<size_t>(first, {.allow_leading_plus = true});
+    if (!parsed) {
         LOG(WARNING) << "Invalid " << name << "=" << value
                      << ", ignoring store replica override";
         return false;
     }
 
-    *out = static_cast<size_t>(parsed);
+    *out = *parsed;
     return true;
 }
 

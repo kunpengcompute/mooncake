@@ -33,6 +33,10 @@ class AscendStoreTestPeer {
         return client.client_buffer_allocator_->allocate(
             client.client_buffer_allocator_->size());
     }
+    static std::optional<BufferHandle> AllocatePoolBuffer(RealClient &client,
+                                                          size_t size) {
+        return client.client_buffer_allocator_->allocateAligned(size, 4096);
+    }
     static tl::expected<int64_t, ErrorCode> ReadRange(
         RealClient &client, void *buffer, size_t dst_offset, size_t src_offset,
         size_t size, bool capacity) {
@@ -316,6 +320,49 @@ TEST_F(AscendStoreStagingTest, BatchReadRejectsMalformedSliceLists) {
                   {"bad"}, {{destination.data()}}, {{SIZE_MAX}}, false),
               invalid);
     EXPECT_EQ(fake.h2d, 0);
+}
+
+TEST_F(AscendStoreStagingTest, LocalPoolSlicesNeedNoUserRegistration) {
+    auto pool = AscendStoreTestPeer::AllocatePoolBuffer(*sender, source.size());
+    ASSERT_TRUE(pool.has_value());
+    std::memcpy(pool->ptr(), source.data(), source.size());
+    ASSERT_EQ(sender->put_from("pool-slice", pool->ptr(), source.size(), {}), 0);
+    EXPECT_EQ(sender->get_into("pool-slice", destination.data(),
+                               destination.size()),
+              static_cast<int64_t>(source.size()));
+    EXPECT_EQ(destination, source);
+}
+
+TEST_F(AscendStoreStagingTest, BatchReadSeparatesSmallAndValidDestinations) {
+    ASSERT_EQ(sender->batch_put_from({"left", "right"},
+                                     {source.data(), source.data()},
+                                     {source.size(), source.size()}, {}),
+              (std::vector<int>{0, 0}));
+    auto results = sender->batch_get_into_multi_buffers(
+        {"left", "right"}, {{destination.data()}, {second.data()}},
+        {{destination.size() - 1}, {second.size()}}, false);
+    EXPECT_EQ(results, (std::vector<int>{
+                           static_cast<int>(ErrorCode::INVALID_PARAMS),
+                           static_cast<int>(source.size())}));
+    EXPECT_TRUE(std::all_of(destination.begin(), destination.end(),
+                            [](char byte) { return byte == 0; }));
+    EXPECT_EQ(second, source);
+}
+
+TEST_F(AscendStoreStagingTest, StagingWithoutNoFRejectsHostPoolRegistration) {
+    alignas(4096) std::array<char, 4096> host{};
+    RealClient::SetNofRuntimeFactoryForTesting([] { return NofRuntime{}; });
+    auto client = RealClient::create();
+    const auto result = client->setup_real("127.0.0.1", "P2PHANDSHAKE", 0,
+                                           64 << 10, "tcp", "",
+                                           master.master_address());
+    RealClient::SetNofRuntimeFactoryForTesting(nullptr);
+    ASSERT_EQ(result, 0);
+    AscendStoreTestPeer::EnableStaging(*client);
+    EXPECT_EQ(client->register_host_pool(host.data(), host.size()),
+              static_cast<int>(ErrorCode::INVALID_PARAMS));
+    ASSERT_EQ(client->register_buffer(host.data(), host.size()), 0);
+    EXPECT_EQ(client->unregister_buffer(host.data()), 0);
 }
 
 TEST_F(AscendStoreStagingTest, RangeReadRequiresWholeObjectAtZeroOffsets) {

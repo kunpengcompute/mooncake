@@ -116,6 +116,15 @@ class MockInitiator : public NVMeoFInitiator {
 
 class VectorMockInitiator : public MockInitiator {
    public:
+    int AcquirePadding(size_t size, bool, void** ptr,
+                       std::shared_ptr<void>* owner) override {
+        if (!allow_padding || size > padding.size()) return -ENOTSUP;
+        *ptr = padding.data();
+        *owner = nullptr;
+        ++padding_requests;
+        return 0;
+    }
+
     int SubmitIOV(NofSegmentHandle* handle,
                   const std::vector<NofBuffer>& buffers, uint64_t byte_offset,
                   uint64_t byte_length, NofIOOp op, NofIOAdaptor* adaptor,
@@ -147,8 +156,11 @@ class VectorMockInitiator : public MockInitiator {
     }
     std::vector<uint8_t> received;
     size_t vector_calls{0};
+    bool allow_padding{false};
+    size_t padding_requests{0};
 
    private:
+    alignas(4096) std::array<uint8_t, 4096> padding{};
     template <typename Next>
     int SubmitVector(NofSegmentHandle* handle, uint64_t byte_offset,
                      uint64_t byte_length, NofIOOp op, NofIOAdaptor* adaptor,
@@ -180,7 +192,9 @@ class VectorMockInitiator : public MockInitiator {
 };
 
 #ifdef USE_NOF
-TEST(NofClientTest, BatchPutAndGetWithDiscontiguousSlices) {
+class NofClientSlicesTest : public testing::TestWithParam<size_t> {};
+
+TEST_P(NofClientSlicesTest, BatchPutAndGetWithDiscontiguousSlices) {
     EmbeddedMaster master;
     ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
 
@@ -195,6 +209,7 @@ TEST(NofClientTest, BatchPutAndGetWithDiscontiguousSlices) {
                     .has_value());
 
     auto initiator = std::make_shared<VectorMockInitiator>();
+    initiator->allow_padding = true;
     initiator->received.resize(segment.size);
     auto client = Client::Create("127.0.0.1", "P2PHANDSHAKE", "tcp",
                                  std::nullopt, master.master_address(), nullptr,
@@ -203,13 +218,14 @@ TEST(NofClientTest, BatchPutAndGetWithDiscontiguousSlices) {
 
     // An object spans two buffers, with an untouched gap in the middle.
     constexpr size_t block = 4096;
+    const size_t tail = block - GetParam();
     alignas(block) std::array<uint8_t, 3 * block> source{}, destination{};
     std::fill_n(source.begin(), block, 0x31);
     std::fill_n(source.begin() + 2 * block, block, 0x72);
     destination.fill(0xff);
     const std::vector<std::string> keys{"discontiguous-nof-key"};
     std::vector<std::vector<Slice>> put_slices{
-        {{source.data(), block}, {source.data() + 2 * block, block}}};
+        {{source.data(), block}, {source.data() + 2 * block, tail}}};
     ReplicateConfig config;
     config.replica_num = 0;
     config.nof_replica_num = 1;
@@ -221,18 +237,25 @@ TEST(NofClientTest, BatchPutAndGetWithDiscontiguousSlices) {
     std::unordered_map<std::string, std::vector<Slice>> get_slices{
         {keys.front(),
          {{destination.data(), block},
-          {destination.data() + 2 * block, block}}}};
+          {destination.data() + 2 * block, tail}}}};
     auto get = (*client)->BatchGet(keys, get_slices);
     ASSERT_EQ(get.size(), 1u);
     ASSERT_TRUE(get.front().has_value());
     EXPECT_TRUE(std::equal(source.begin(), source.begin() + block,
                            destination.begin()));
-    EXPECT_TRUE(std::equal(source.begin() + 2 * block, source.end(),
+    EXPECT_TRUE(std::equal(source.begin() + 2 * block,
+                           source.begin() + 2 * block + tail,
                            destination.begin() + 2 * block));
     EXPECT_TRUE(std::all_of(destination.begin() + block,
                             destination.begin() + 2 * block,
                             [](uint8_t byte) { return byte == 0xff; }));
+    EXPECT_TRUE(std::all_of(destination.begin() + 2 * block + tail,
+                            destination.end(),
+                            [](uint8_t byte) { return byte == 0xff; }));
+    EXPECT_EQ(initiator->padding_requests, GetParam() == 0 ? 0u : 2u);
 }
+INSTANTIATE_TEST_SUITE_P(AlignedAndPartialBlocks, NofClientSlicesTest,
+                         testing::Values(0u, 1u, 17u));
 #endif
 
 TEST(NofWorkerPoolTest, VectorBuffersKeepOffsetsAcrossChunks) {

@@ -224,5 +224,31 @@ TEST_F(AscendRegistrationTest, UbFailuresPreserveRegistrationStateForRetry) {
     EXPECT_EQ(ub_registers, 2);
     EXPECT_EQ(ub_unregisters, 2);
 }
+
+TEST_F(AscendRegistrationTest, FailedPdInvalidationRetainsMrUntilRetry) {
+    ASSERT_EQ(plane.RegisterRegion(memory.data(), memory.size()), 0);
+    ibv_mr* mr = nullptr;
+    ASSERT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 512,
+                                  IBV_ACCESS_LOCAL_WRITE, &mr),
+              0);
+    fail_deregister = true;
+    plane.InvalidatePd(&pd);
+    EXPECT_EQ(mr_unregisters, 0);
+
+    ibv_mr* retained = nullptr;
+    ASSERT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 512,
+                                  IBV_ACCESS_LOCAL_WRITE, &retained),
+              0);
+    EXPECT_EQ(retained, mr);
+    EXPECT_EQ(mr_registers, 1);
+
+    fail_deregister = false;
+    plane.InvalidatePd(&pd);
+    EXPECT_EQ(mr_unregisters, 1);
+    ASSERT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 512,
+                                  IBV_ACCESS_LOCAL_WRITE, &retained),
+              0);
+    EXPECT_EQ(mr_registers, 2);
+}
 }  // namespace
 }  // namespace mooncake

@@ -9,10 +9,75 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <cerrno>
+
 #include "nof/spdk_initiator.h"
 
 namespace mooncake {
 namespace {
+
+TEST(SpdkInitiatorTest, InvalidArgumentsDoNotRequireAnSpdkEnvironment) {
+    SpdkInitiator initiator;
+    std::array<char, 4096> buffer{};
+    EXPECT_EQ(initiator.RegisterMemory(nullptr, buffer.size()),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(initiator.RegisterHostPool(buffer.data(), 0),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(initiator.RegisterDeviceMemory(nullptr, buffer.size()),
+              ErrorCode::INVALID_PARAMS);
+
+    NofIOAdaptor adaptor{};
+    NofSglIOAdaptor sgl_adaptor{};
+    EXPECT_EQ(initiator.SubmitIO(nullptr, buffer.data(), 0, buffer.size(),
+                                 NofIOOp::kRead, &adaptor),
+              -EINVAL);
+    EXPECT_EQ(initiator.SubmitIOV(nullptr, 0, buffer.size(), NofIOOp::kRead,
+                                  &sgl_adaptor),
+              -EINVAL);
+    EXPECT_EQ(initiator.SubmitIOV(nullptr, {{buffer.data(), buffer.size()}}, 0,
+                                  buffer.size(), NofIOOp::kWrite, &adaptor),
+              -EINVAL);
+    EXPECT_EQ(initiator.PollCompletion(nullptr, 1), -EINVAL);
+
+    void* padding = nullptr;
+    std::shared_ptr<void> owner;
+    EXPECT_EQ(initiator.AcquirePadding(0, true, &padding, &owner), -EINVAL);
+    EXPECT_EQ(padding, nullptr);
+    EXPECT_FALSE(owner);
+    const auto capabilities = initiator.GetCapabilities();
+    EXPECT_TRUE(capabilities.supports_sgl);
+    EXPECT_EQ(capabilities.dma_alignment, 4u);
+}
+
+TEST(SpdkInitiatorTest, WritePaddingIsZeroAndReadSlotsAreExclusive) {
+    SpdkInitiator initiator;
+    void *write = nullptr, *first_read = nullptr, *second_read = nullptr;
+    std::shared_ptr<void> write_owner, first_read_owner, second_read_owner;
+    const int rc = initiator.AcquirePadding(4096, true, &write, &write_owner);
+    if (rc == -ENOMEM) GTEST_SKIP() << "SPDK DMA allocation unavailable";
+    ASSERT_EQ(rc, 0);
+    ASSERT_NE(write, nullptr);
+    const auto* bytes = static_cast<const unsigned char*>(write);
+    EXPECT_TRUE(std::all_of(bytes, bytes + 4096,
+                            [](unsigned char byte) { return byte == 0; }));
+    ASSERT_EQ(initiator.AcquirePadding(17, false, &first_read, &first_read_owner),
+              0);
+    ASSERT_EQ(initiator.AcquirePadding(17, false, &second_read,
+                                       &second_read_owner),
+              0);
+    EXPECT_NE(first_read, second_read);
+    EXPECT_NE(first_read, write);
+    EXPECT_NE(second_read, write);
+    first_read_owner.reset();
+    void* reused = nullptr;
+    std::shared_ptr<void> reused_owner;
+    ASSERT_EQ(initiator.AcquirePadding(17, false, &reused, &reused_owner), 0);
+    EXPECT_EQ(reused, first_read);
+    EXPECT_EQ(initiator.AcquirePadding(4097, true, &reused, &reused_owner),
+              -E2BIG);
+}
 
 TEST(NofEnvReacquireTest, DmaAllocatorReacquiresEnvAfterLastRelease) {
     {

@@ -33,6 +33,12 @@ class AscendStoreTestPeer {
         return client.client_buffer_allocator_->allocate(
             client.client_buffer_allocator_->size());
     }
+    static tl::expected<int64_t, ErrorCode> ReadRange(
+        RealClient &client, void *buffer, size_t dst_offset, size_t src_offset,
+        size_t size, bool capacity) {
+        return client.get_into_range_internal("range", buffer, dst_offset,
+                                              src_offset, size, capacity, true);
+    }
 };
 namespace {
 class FakeAscend final : public device::AcceleratorDevice {
@@ -312,6 +318,26 @@ TEST_F(AscendStoreStagingTest, BatchReadRejectsMalformedSliceLists) {
     EXPECT_EQ(fake.h2d, 0);
 }
 
+TEST_F(AscendStoreStagingTest, RangeReadRequiresWholeObjectAtZeroOffsets) {
+    ASSERT_EQ(sender->put_from("range", source.data(), source.size(), {}), 0);
+    const auto verify_rejected = [&](size_t dst, size_t src, bool capacity) {
+        auto result = AscendStoreTestPeer::ReadRange(
+            *sender, destination.data(), dst, src, destination.size(), capacity);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    };
+    verify_rejected(1, 0, true);
+    verify_rejected(0, 1, true);
+    verify_rejected(0, 0, false);
+    EXPECT_EQ(fake.h2d, 0);
+
+    auto full = AscendStoreTestPeer::ReadRange(
+        *sender, destination.data(), 0, 0, destination.size(), true);
+    ASSERT_TRUE(full.has_value());
+    EXPECT_EQ(full.value(), static_cast<int64_t>(source.size()));
+    EXPECT_EQ(destination, source);
+}
+
 TEST_F(AscendStoreStagingTest, UnregisterWaitsForActiveWrite) {
     std::promise<void> entered, release;
     fake.copy_release = release.get_future().share();
@@ -435,13 +461,15 @@ class HostRoundTripInitiator final : public RegistrationProbe {
     std::array<char, 4096> storage{};
     bool vector_io{false};
     int vector_writes{0};
+    bool fail_open{false};
 
     NofCapabilities GetCapabilities() const override {
         return {.supports_sgl = vector_io};
     }
 
     NofSegmentHandle *OpenSegment(const std::string &) override {
-        return reinterpret_cast<NofSegmentHandle *>(&handle_);
+        return fail_open ? nullptr
+                         : reinterpret_cast<NofSegmentHandle *>(&handle_);
     }
     int SubmitIO(NofSegmentHandle *, void *buffer, uint64_t, uint64_t bytes,
                  NofIOOp op, NofIOAdaptor *adaptor) override {
@@ -543,6 +571,57 @@ TEST_F(AscendStoreStagingTest, NoFDeviceSlicesUseVectorIoForDisjointBuffers) {
     EXPECT_TRUE(std::all_of(initiator->storage.begin() + block / 2,
                             initiator->storage.end(),
                             [](char byte) { return byte == 'b'; }));
+}
+
+TEST(AscendNofHostBuffersTest, ChecksReplicaGeometryBeforeNoFSubmission) {
+    constexpr size_t block = 4096;
+    TransferEngine engine;
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1", "127.0.0.1", 0), 0);
+    std::shared_ptr<StorageBackend> backend;
+    auto initiator = std::make_shared<HostRoundTripInitiator>();
+    TransferSubmitter submitter(engine, backend, "127.0.0.1", nullptr, 0,
+                                initiator);
+
+    Replica::Descriptor replica{};
+    replica.status = ReplicaStatus::COMPLETE;
+    replica.descriptor_variant = NoFDescriptor{
+        {block, 0, "nof", "mock-nof-endpoint"}, block - 1, block};
+    auto &nof = replica.get_nof_descriptor();
+    auto result = submitter.GetNofIoRequirements(replica, block - 1);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->block_size, block);
+    EXPECT_EQ(result->buffer_alignment, block);
+    EXPECT_NE(result->segment, nullptr);
+
+    const auto expect_error = [&](size_t size, ErrorCode error) {
+        const auto rejected = submitter.GetNofIoRequirements(replica, size);
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), error);
+    };
+    expect_error(0, ErrorCode::INVALID_PARAMS);
+    expect_error(block, ErrorCode::INVALID_PARAMS);
+    initiator->fail_open = true;
+    expect_error(block - 1, ErrorCode::TRANSFER_FAIL);
+    initiator->fail_open = false;
+    nof.block_size = block / 2;
+    expect_error(block - 1, ErrorCode::INVALID_PARAMS);
+    nof.block_size = block;
+    nof.buffer_descriptor.buffer_address_ = 1;
+    expect_error(block - 1, ErrorCode::INVALID_PARAMS);
+    nof.buffer_descriptor.buffer_address_ = 0;
+    nof.buffer_descriptor.size_ = block - 1;
+    expect_error(block - 1, ErrorCode::INVALID_PARAMS);
+
+    nof.buffer_descriptor.size_ = block;
+    initiator->vector_io = true;
+    alignas(block) std::array<char, block> host{};
+    std::vector<Slice> unaligned{{host.data() + 1, block - 1}};
+    EXPECT_FALSE(submitter.submit(replica, unaligned, TransferRequest::WRITE));
+    // This initiator cannot supply padding for a partial final block.
+    std::vector<Slice> short_write{{host.data(), block - 1}};
+    EXPECT_FALSE(submitter.submit(replica, short_write, TransferRequest::WRITE));
+    EXPECT_EQ(initiator->vector_writes, 0);
+    EXPECT_EQ(initiator->storage.front(), '\0');
 }
 
 TEST(AscendNofHostBuffersTest, ReusesRegisteredBuffersWithoutStaging) {

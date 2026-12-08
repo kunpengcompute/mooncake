@@ -562,24 +562,28 @@ add_store_test(master_heartbeat_metric_test master_heartbeat_metric_test.cpp)
 
 add_store_test(ascend_store_staging_test ascend_store_staging_test.cpp)
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT USE_ASCEND_NDR AND NOT
-                                                          USE_ASCEND_STAGING)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND NOT USE_ASCEND_NDR
+   AND NOT USE_ASCEND_STAGING)
   set(ascend_route_source
-      ../../mooncake-transfer-engine/src/transport/rdma_transport/ascend_storage_config.cpp)
+      ../../mooncake-transfer-engine/src/transport/rdma_transport/ascend_storage_config.cpp
+  )
   add_store_test(
-    ascend_store_route_mock_test
-    ascend_store_route_mock_test.cpp
+    ascend_store_route_mock_test ascend_store_route_mock_test.cpp
     ../../mooncake-transfer-engine/tests/ascend_mock_sysfs.cpp
     ${ascend_route_source})
   # Enable route parsing in the mock object while retaining the Store's real
   # feature flags so its unsupported-mode checks can be exercised.
-  set_property(SOURCE ${ascend_route_source} APPEND PROPERTY
-               COMPILE_DEFINITIONS USE_ASCEND_NDR USE_ASCEND_STAGING)
+  set_property(
+    SOURCE ${ascend_route_source}
+    APPEND
+    PROPERTY COMPILE_DEFINITIONS USE_ASCEND_NDR USE_ASCEND_STAGING)
   target_include_directories(
-    ascend_store_route_mock_test BEFORE PRIVATE
-    ../../mooncake-transfer-engine/tent/tests/mock_acl
-    ../../mooncake-transfer-engine/tests)
+    ascend_store_route_mock_test BEFORE
+    PRIVATE ../../mooncake-transfer-engine/tent/tests/mock_acl
+            ../../mooncake-transfer-engine/tests)
   target_link_libraries(ascend_store_route_mock_test PRIVATE ${CMAKE_DL_LIBS})
-  set_target_properties(ascend_store_route_mock_test PROPERTIES ENABLE_EXPORTS ON)
+  set_target_properties(ascend_store_route_mock_test PROPERTIES ENABLE_EXPORTS
+                                                                ON)
 endif()
 add_store_test(parameter_plane_support_test parameter_plane_support_test.cpp)

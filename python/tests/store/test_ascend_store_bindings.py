@@ -27,7 +27,12 @@ def test_ascend_capabilities_match_the_build_modes(native_store):
 
     assert capabilities["api_version"] == 1
     assert capabilities["complete_object_only"] is True
-    for mode in ("data_staging", "parameter_direct", "nof", "data_staging_nof_host_buffers"):
+    for mode in (
+        "data_staging",
+        "parameter_direct",
+        "nof",
+        "data_staging_nof_host_buffers",
+    ):
         assert type(capabilities[mode]) is bool
     assert capabilities["data_staging_nof_host_buffers"] == (
         capabilities["data_staging"] and capabilities["nof"]

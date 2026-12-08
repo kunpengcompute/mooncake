@@ -48,10 +48,10 @@ namespace {
     if (unsetenv("MOONCAKE_CONFIG_PATH") != 0) std::exit(1);
     const int cached_result = config.InitializeFromEnvironment();
     std::exit(rc == expected_result && cached_result == expected_result &&
-                       config.Mode() == AscendTransferMode::Legacy &&
-                       !config.HasRoute()
-                   ? 0
-                   : 1);
+                      config.Mode() == AscendTransferMode::Legacy &&
+                      !config.HasRoute()
+                  ? 0
+                  : 1);
 }
 }  // namespace
 
@@ -92,9 +92,9 @@ TEST(AscendStorageConfigDeathTest, MissingEnvironmentUsesLegacyMode) {
             auto &config = AscendStorageConfig::GetInstance();
             const int rc = config.InitializeFromEnvironment();
             std::exit(rc == 0 && config.Mode() == AscendTransferMode::Legacy &&
-                               !config.HasRoute()
-                           ? 0
-                           : 1);
+                              !config.HasRoute()
+                          ? 0
+                          : 1);
         },
         ::testing::ExitedWithCode(0), "");
 }
@@ -266,10 +266,10 @@ TEST(AscendStorageConfig, DeviceSelectionRequiresMatchingNonLegacyMode) {
     EXPECT_EQ(AscendStorageConfig::ParseDevice(
                   root, -1, AscendTransferMode::DataStaging, device),
               -EINVAL);
-    EXPECT_EQ(AscendStorageConfig::ParseDevice(Json::Value(Json::objectValue), 7,
-                                                AscendTransferMode::Legacy,
-                                                device),
-              -EINVAL);
+    EXPECT_EQ(
+        AscendStorageConfig::ParseDevice(Json::Value(Json::objectValue), 7,
+                                         AscendTransferMode::Legacy, device),
+        -EINVAL);
 }
 
 TEST(AscendStorageConfig, LegacyDeviceNameMayBeEmptyButMustBeString) {
@@ -290,9 +290,8 @@ TEST(AscendStorageConfig, RejectsInvalidRouteFields) {
     const struct {
         const char *field;
         Json::Value value;
-    } cases[] = {{"rdma_port", "1"},   {"rdma_port", 0},
-                 {"rdma_port", 256},   {"gid_index", "0"},
-                 {"gid_index", -1},    {"rdma_device", ""},
+    } cases[] = {{"rdma_port", "1"},    {"rdma_port", 0},  {"rdma_port", 256},
+                 {"gid_index", "0"},    {"gid_index", -1}, {"rdma_device", ""},
                  {"rdma_device", "a/b"}};
 
     for (const auto &test : cases) {

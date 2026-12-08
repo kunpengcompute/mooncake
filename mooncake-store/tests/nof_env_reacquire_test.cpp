@@ -43,8 +43,8 @@ TEST(SpdkInitiatorTest, InvalidArgumentsDoNotRequireAnSpdkEnvironment) {
     const NofBuffer buffers[] = {{buffer.data(), buffer.size()}};
     auto sgl = initiator.PrepareIOV(buffers);
     ASSERT_TRUE(sgl);
-    EXPECT_EQ(initiator.SubmitIOV(nullptr, sgl, 0,
-                                  buffer.size(), NofIOOp::kWrite, &adaptor),
+    EXPECT_EQ(initiator.SubmitIOV(nullptr, sgl, 0, buffer.size(),
+                                  NofIOOp::kWrite, &adaptor),
               -EINVAL);
     EXPECT_EQ(initiator.PollCompletion(nullptr, 1), -EINVAL);
 
@@ -113,8 +113,8 @@ TEST(SpdkInitiatorTest, RejectsOddHostPoolRegistrationSpan) {
 
     constexpr const char* name = "MC_NOF_HOST_MR_SIZE_MB";
     const char* value = std::getenv(name);
-    const auto previous = value ? std::make_optional(std::string(value))
-                                : std::nullopt;
+    const auto previous =
+        value ? std::make_optional(std::string(value)) : std::nullopt;
     ASSERT_EQ(setenv(name, "3", 1), 0);
     const auto result = initiator.RegisterHostPool(buffer, 4096);
     if (previous) {
@@ -123,7 +123,8 @@ TEST(SpdkInitiatorTest, RejectsOddHostPoolRegistrationSpan) {
         EXPECT_EQ(unsetenv(name), 0);
     }
     EXPECT_EQ(result, ErrorCode::INVALID_PARAMS);
-    if (result == ErrorCode::OK || result == ErrorCode::NOF_REGISTRATION_STUCK) {
+    if (result == ErrorCode::OK ||
+        result == ErrorCode::NOF_REGISTRATION_STUCK) {
         const auto cleanup = initiator.UnregisterMemory(buffer);
         EXPECT_EQ(cleanup, ErrorCode::OK);
         if (cleanup != ErrorCode::OK) (void)owner.release();
@@ -141,11 +142,11 @@ TEST(SpdkInitiatorTest, WritePaddingIsZeroAndReadSlotsAreExclusive) {
     const auto* bytes = static_cast<const unsigned char*>(write);
     EXPECT_TRUE(std::all_of(bytes, bytes + 4096,
                             [](unsigned char byte) { return byte == 0; }));
-    ASSERT_EQ(initiator.AcquirePadding(17, false, &first_read, &first_read_owner),
-              0);
-    ASSERT_EQ(initiator.AcquirePadding(17, false, &second_read,
-                                       &second_read_owner),
-              0);
+    ASSERT_EQ(
+        initiator.AcquirePadding(17, false, &first_read, &first_read_owner), 0);
+    ASSERT_EQ(
+        initiator.AcquirePadding(17, false, &second_read, &second_read_owner),
+        0);
     EXPECT_NE(first_read, second_read);
     EXPECT_NE(first_read, write);
     EXPECT_NE(second_read, write);

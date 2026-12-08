@@ -88,7 +88,8 @@ extern "C" int stat64(const char* path, struct stat64* info) noexcept {
     return real(Redirect(path, redirected), info);
 }
 
-extern "C" int __xstat(int version, const char* path, struct stat* info) noexcept {
+extern "C" int __xstat(int version, const char* path,
+                       struct stat* info) noexcept {
     using Function = int (*)(int, const char*, struct stat*);
     static auto real = SystemFunction<Function>("__xstat");
     std::string redirected;

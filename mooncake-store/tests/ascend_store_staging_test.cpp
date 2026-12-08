@@ -51,9 +51,8 @@ class AscendStoreTestPeer {
     }
     static ErrorCode RegisterLocalPoolForNoF(RealClient &client) {
         auto &pool = *client.client_buffer_allocator_;
-        const auto result =
-            client.nof_runtime_.initiator->RegisterHostPool(pool.getBase(),
-                                                           pool.size());
+        const auto result = client.nof_runtime_.initiator->RegisterHostPool(
+            pool.getBase(), pool.size());
         client.local_buffer_nof_registered_ = result == ErrorCode::OK;
         return result;
     }
@@ -171,8 +170,8 @@ TEST(AscendStoreSetupDeathTest, RejectsMalformedRouteBeforeConnecting) {
             const int result = client->setup_real(
                 "127.0.0.1", "P2PHANDSHAKE", 0, 0, "rdma", "", "127.0.0.1:1");
             client.reset();
-            std::exit(result == static_cast<int>(ErrorCode::INVALID_PARAMS) ? 0
-                                                                           : 1);
+            std::exit(
+                result == static_cast<int>(ErrorCode::INVALID_PARAMS) ? 0 : 1);
         },
         ::testing::ExitedWithCode(0), "Cannot read Mooncake config");
 }
@@ -186,10 +185,11 @@ TEST(AscendStoreSetupDeathTest, RejectsInvalidNoFStagingFlagBeforeConnecting) {
             const int result = client->setup_real(
                 "127.0.0.1", "P2PHANDSHAKE", 0, 0, "tcp", "", "127.0.0.1:1");
             client.reset();
-            std::exit(result == static_cast<int>(ErrorCode::INVALID_PARAMS) ? 0
-                                                                           : 1);
+            std::exit(
+                result == static_cast<int>(ErrorCode::INVALID_PARAMS) ? 0 : 1);
         },
-        ::testing::ExitedWithCode(0), "MC_STORE_NOF_HOST_STAGING must be 0 or 1");
+        ::testing::ExitedWithCode(0),
+        "MC_STORE_NOF_HOST_STAGING must be 0 or 1");
 }
 
 TEST(AscendStoreSetupDeathTest, FailedNoFPoolCleanupRetainsAllocation) {
@@ -197,10 +197,11 @@ TEST(AscendStoreSetupDeathTest, FailedNoFPoolCleanupRetainsAllocation) {
     EXPECT_EXIT(
         {
             testing::InProcMaster master;
-            if (!master.Start(InProcMasterConfigBuilder().build())) std::exit(1);
+            if (!master.Start(InProcMasterConfigBuilder().build()))
+                std::exit(1);
             auto client = RealClient::create();
             if (client->setup_real("127.0.0.1", "P2PHANDSHAKE", 0, 64 << 10,
-                                  "tcp", "", master.master_address()) != 0)
+                                   "tcp", "", master.master_address()) != 0)
                 std::exit(1);
             auto probe = std::make_shared<RegistrationProbe>();
             AscendStoreTestPeer::EnableDirect(*client, probe);
@@ -210,9 +211,9 @@ TEST(AscendStoreSetupDeathTest, FailedNoFPoolCleanupRetainsAllocation) {
             const auto pool = AscendStoreTestPeer::LocalPoolLifetime(*client);
             probe->fail_unregister = true;
             const int teardown = client->tearDownAll();
-            const int setup_retry = client->setup_real(
-                "127.0.0.1", "P2PHANDSHAKE", 0, 64 << 10, "tcp", "",
-                master.master_address());
+            const int setup_retry =
+                client->setup_real("127.0.0.1", "P2PHANDSHAKE", 0, 64 << 10,
+                                   "tcp", "", master.master_address());
             client.reset();
             master.Stop();
             const int error = static_cast<int>(ErrorCode::INTERNAL_ERROR);
@@ -312,15 +313,15 @@ TEST_F(AscendStoreStagingTest, FailedReadCopyReleasesStagingBuffer) {
 
     fake.fail = true;
     EXPECT_EQ(sender->batch_get_into_multi_buffers(
-                  {"read-copy"}, {{destination.data()}},
-                  {{destination.size()}}, false),
+                  {"read-copy"}, {{destination.data()}}, {{destination.size()}},
+                  false),
               std::vector<int>{static_cast<int>(ErrorCode::TRANSFER_FAIL)});
     EXPECT_TRUE(AscendStoreTestPeer::PoolIsFree(*sender));
 
     fake.fail = false;
-    EXPECT_EQ(sender->get_into("read-copy", destination.data(),
-                               destination.size()),
-              static_cast<int64_t>(source.size()));
+    EXPECT_EQ(
+        sender->get_into("read-copy", destination.data(), destination.size()),
+        static_cast<int64_t>(source.size()));
     EXPECT_EQ(source, destination);
 }
 
@@ -350,16 +351,18 @@ TEST_F(AscendStoreStagingTest, SingleBufferWritesAndUpsertUseStaging) {
     ASSERT_EQ(sender->batch_put_from({"batched"}, {source.data()},
                                      {source.size()}, config),
               std::vector<int>{0});
-    ASSERT_EQ(sender->get_into("single", destination.data(), destination.size()),
-              static_cast<int64_t>(source.size()));
+    ASSERT_EQ(
+        sender->get_into("single", destination.data(), destination.size()),
+        static_cast<int64_t>(source.size()));
     EXPECT_EQ(destination, source);
 
     std::fill(second.begin(), second.end(), 'x');
     ASSERT_EQ(sender->batch_upsert_from_multi_buffers(
                   {"batched"}, {{second.data()}}, {{second.size()}}, config),
               std::vector<int>{0});
-    ASSERT_EQ(sender->get_into("batched", destination.data(), destination.size()),
-              static_cast<int64_t>(second.size()));
+    ASSERT_EQ(
+        sender->get_into("batched", destination.data(), destination.size()),
+        static_cast<int64_t>(second.size()));
     EXPECT_EQ(destination, second);
     EXPECT_TRUE(AscendStoreTestPeer::PoolIsFree(*sender));
 }
@@ -368,9 +371,10 @@ TEST_F(AscendStoreStagingTest, NoFHostModeRejectsMemoryOnlyReplicas) {
     ASSERT_EQ(sender->put_from("memory-only", source.data(), source.size(), {}),
               0);
     AscendStoreTestPeer::EnableNofHostBuffers(*sender);
-    EXPECT_EQ(sender->batch_get_into({"memory-only"}, {destination.data()},
-                                     {destination.size()}),
-              std::vector<int64_t>{static_cast<int>(ErrorCode::INVALID_REPLICA)});
+    EXPECT_EQ(
+        sender->batch_get_into({"memory-only"}, {destination.data()},
+                               {destination.size()}),
+        std::vector<int64_t>{static_cast<int>(ErrorCode::INVALID_REPLICA)});
     EXPECT_EQ(sender->batch_upsert_from_multi_buffers(
                   {"memory-only"}, {{source.data()}}, {{source.size()}}, {}),
               std::vector<int>{static_cast<int>(ErrorCode::INVALID_PARAMS)});
@@ -384,13 +388,16 @@ TEST_F(AscendStoreStagingTest, NoFHostModeRequiresOnlyNoFReplicasForWrites) {
     ASSERT_EQ(sender->register_host_pool(host.data(), host.size()), 0);
 
     const auto check_rejected = [&](const ReplicateConfig &config) {
-        const std::vector<int> invalid{static_cast<int>(ErrorCode::INVALID_PARAMS)};
-        EXPECT_EQ(sender->batch_put_from_multi_buffers(
-                      {"invalid-policy"}, {{host.data()}}, {{host.size()}}, config),
-                  invalid);
-        EXPECT_EQ(sender->batch_upsert_from_multi_buffers(
-                      {"invalid-policy"}, {{host.data()}}, {{host.size()}}, config),
-                  invalid);
+        const std::vector<int> invalid{
+            static_cast<int>(ErrorCode::INVALID_PARAMS)};
+        EXPECT_EQ(
+            sender->batch_put_from_multi_buffers(
+                {"invalid-policy"}, {{host.data()}}, {{host.size()}}, config),
+            invalid);
+        EXPECT_EQ(
+            sender->batch_upsert_from_multi_buffers(
+                {"invalid-policy"}, {{host.data()}}, {{host.size()}}, config),
+            invalid);
     };
     ReplicateConfig config;
     config.replica_counts_explicit = true;
@@ -422,7 +429,8 @@ TEST_F(AscendStoreStagingTest, RejectsInvalidAndOverlappingRegistrations) {
               std::vector<int>{0});
 }
 
-TEST_F(AscendStoreStagingTest, ReadReportsPoolExhaustionAndSucceedsAfterRelease) {
+TEST_F(AscendStoreStagingTest,
+       ReadReportsPoolExhaustionAndSucceedsAfterRelease) {
     ASSERT_EQ(sender->put_from("pool-full", source.data(), source.size(), {}),
               0);
     {
@@ -433,9 +441,9 @@ TEST_F(AscendStoreStagingTest, ReadReportsPoolExhaustionAndSucceedsAfterRelease)
                   static_cast<int>(ErrorCode::NO_AVAILABLE_HANDLE));
         EXPECT_EQ(fake.h2d, 0);
     }
-    ASSERT_EQ(sender->get_into("pool-full", destination.data(),
-                               destination.size()),
-              static_cast<int64_t>(source.size()));
+    ASSERT_EQ(
+        sender->get_into("pool-full", destination.data(), destination.size()),
+        static_cast<int64_t>(source.size()));
     EXPECT_EQ(destination, source);
 }
 
@@ -451,9 +459,9 @@ TEST_F(AscendStoreStagingTest, ExhaustedWriteStagingDoesNotPublishObject) {
     EXPECT_EQ(sender->get_into("write-pool-full", destination.data(),
                                destination.size()),
               static_cast<int>(ErrorCode::OBJECT_NOT_FOUND));
-    ASSERT_EQ(sender->put_from("write-pool-full", source.data(), source.size(),
-                               {}),
-              0);
+    ASSERT_EQ(
+        sender->put_from("write-pool-full", source.data(), source.size(), {}),
+        0);
     EXPECT_EQ(sender->get_into("write-pool-full", destination.data(),
                                destination.size()),
               static_cast<int64_t>(source.size()));
@@ -464,8 +472,8 @@ TEST_F(AscendStoreStagingTest, UpsertRejectsMissingBufferGroupWithoutWriting) {
     const std::vector<std::string> keys{"first-upsert", "second-upsert"};
     const std::vector<int> invalid(keys.size(),
                                    static_cast<int>(ErrorCode::INVALID_PARAMS));
-    EXPECT_EQ(sender->batch_upsert_from_multi_buffers(
-                  keys, {{source.data()}}, {{source.size()}}, {}),
+    EXPECT_EQ(sender->batch_upsert_from_multi_buffers(keys, {{source.data()}},
+                                                      {{source.size()}}, {}),
               invalid);
     EXPECT_EQ(fake.d2h, 0u);
     for (const auto &key : keys) {
@@ -488,11 +496,12 @@ TEST_F(AscendStoreStagingTest, RejectsSessionAndPartialRangeOperations) {
 
 TEST_F(AscendStoreStagingTest, BatchReadRejectsMalformedSliceLists) {
     const std::vector<int> invalid{static_cast<int>(ErrorCode::INVALID_PARAMS)};
-    EXPECT_EQ(sender->batch_get_into_multi_buffers(
-                  {"bad"}, {{destination.data(), second.data()}}, {{4096}}, false),
-              invalid);
-    EXPECT_EQ(sender->batch_get_into_multi_buffers(
-                  {"bad"}, {{nullptr}}, {{4096}}, false),
+    EXPECT_EQ(
+        sender->batch_get_into_multi_buffers(
+            {"bad"}, {{destination.data(), second.data()}}, {{4096}}, false),
+        invalid);
+    EXPECT_EQ(sender->batch_get_into_multi_buffers({"bad"}, {{nullptr}},
+                                                   {{4096}}, false),
               invalid);
     EXPECT_EQ(sender->batch_get_into_multi_buffers(
                   {"bad"}, {{destination.data()}}, {{0}}, false),
@@ -507,10 +516,11 @@ TEST_F(AscendStoreStagingTest, LocalPoolSlicesNeedNoUserRegistration) {
     auto pool = AscendStoreTestPeer::AllocatePoolBuffer(*sender, source.size());
     ASSERT_TRUE(pool.has_value());
     std::memcpy(pool->ptr(), source.data(), source.size());
-    ASSERT_EQ(sender->put_from("pool-slice", pool->ptr(), source.size(), {}), 0);
-    EXPECT_EQ(sender->get_into("pool-slice", destination.data(),
-                               destination.size()),
-              static_cast<int64_t>(source.size()));
+    ASSERT_EQ(sender->put_from("pool-slice", pool->ptr(), source.size(), {}),
+              0);
+    EXPECT_EQ(
+        sender->get_into("pool-slice", destination.data(), destination.size()),
+        static_cast<int64_t>(source.size()));
     EXPECT_EQ(destination, source);
 }
 
@@ -534,9 +544,9 @@ TEST_F(AscendStoreStagingTest, BatchReadSeparatesSmallAndValidDestinations) {
     auto results = sender->batch_get_into_multi_buffers(
         {"left", "right"}, {{destination.data()}, {second.data()}},
         {{destination.size() - 1}, {second.size()}}, false);
-    EXPECT_EQ(results, (std::vector<int>{
-                           static_cast<int>(ErrorCode::INVALID_PARAMS),
-                           static_cast<int>(source.size())}));
+    EXPECT_EQ(results,
+              (std::vector<int>{static_cast<int>(ErrorCode::INVALID_PARAMS),
+                                static_cast<int>(source.size())}));
     EXPECT_TRUE(std::all_of(destination.begin(), destination.end(),
                             [](char byte) { return byte == 0; }));
     EXPECT_EQ(second, source);
@@ -546,9 +556,9 @@ TEST_F(AscendStoreStagingTest, StagingWithoutNoFRejectsHostPoolRegistration) {
     alignas(4096) std::array<char, 4096> host{};
     RealClient::SetNofRuntimeFactoryForTesting([] { return NofRuntime{}; });
     auto client = RealClient::create();
-    const auto result = client->setup_real("127.0.0.1", "P2PHANDSHAKE", 0,
-                                           64 << 10, "tcp", "",
-                                           master.master_address());
+    const auto result =
+        client->setup_real("127.0.0.1", "P2PHANDSHAKE", 0, 64 << 10, "tcp", "",
+                           master.master_address());
     RealClient::SetNofRuntimeFactoryForTesting(nullptr);
     ASSERT_EQ(result, 0);
     AscendStoreTestPeer::EnableStaging(*client);
@@ -561,8 +571,9 @@ TEST_F(AscendStoreStagingTest, StagingWithoutNoFRejectsHostPoolRegistration) {
 TEST_F(AscendStoreStagingTest, RangeReadRequiresWholeObjectAtZeroOffsets) {
     ASSERT_EQ(sender->put_from("range", source.data(), source.size(), {}), 0);
     const auto verify_rejected = [&](size_t dst, size_t src, bool capacity) {
-        auto result = AscendStoreTestPeer::ReadRange(
-            *sender, destination.data(), dst, src, destination.size(), capacity);
+        auto result =
+            AscendStoreTestPeer::ReadRange(*sender, destination.data(), dst,
+                                           src, destination.size(), capacity);
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
     };
@@ -571,8 +582,8 @@ TEST_F(AscendStoreStagingTest, RangeReadRequiresWholeObjectAtZeroOffsets) {
     verify_rejected(0, 0, false);
     EXPECT_EQ(fake.h2d, 0);
 
-    auto full = AscendStoreTestPeer::ReadRange(
-        *sender, destination.data(), 0, 0, destination.size(), true);
+    auto full = AscendStoreTestPeer::ReadRange(*sender, destination.data(), 0,
+                                               0, destination.size(), true);
     ASSERT_TRUE(full.has_value());
     EXPECT_EQ(full.value(), static_cast<int64_t>(source.size()));
     EXPECT_EQ(destination, source);
@@ -707,17 +718,20 @@ TEST_F(AscendStoreStagingTest, DeviceRegistrationChecksDeviceAndRange) {
     const int invalid = static_cast<int>(ErrorCode::INVALID_PARAMS);
 
     fake.pointer_device_id = 7;
-    EXPECT_EQ(sender->register_buffer(device_buffer.data(), device_buffer.size()),
-              invalid);
+    EXPECT_EQ(
+        sender->register_buffer(device_buffer.data(), device_buffer.size()),
+        invalid);
     fake.pointer_device_id = -1;
-    EXPECT_EQ(sender->register_buffer(device_buffer.data(), device_buffer.size() + 1),
-              invalid);
-    ASSERT_EQ(sender->register_buffer(device_buffer.data(), device_buffer.size()),
-              0);
+    EXPECT_EQ(
+        sender->register_buffer(device_buffer.data(), device_buffer.size() + 1),
+        invalid);
+    ASSERT_EQ(
+        sender->register_buffer(device_buffer.data(), device_buffer.size()), 0);
     EXPECT_EQ(sender->unregister_buffer(device_buffer.data()), 0);
 }
 
-TEST_F(AscendStoreStagingTest, HostRegistrationFailureIsOptionalInParameterMode) {
+TEST_F(AscendStoreStagingTest,
+       HostRegistrationFailureIsOptionalInParameterMode) {
     alignas(4096) std::array<char, 4096> host{};
     auto probe = std::make_shared<RegistrationProbe>();
     probe->fail_host_register = true;
@@ -754,11 +768,12 @@ TEST_F(AscendStoreStagingTest, StuckHostRegistrationBlocksUseUntilCleanup) {
     EXPECT_EQ(sender->unregister_buffer(host.data()), 0);
 }
 
-TEST_F(AscendStoreStagingTest, ParameterModeCanSkipTransferEngineHbmRegistration) {
+TEST_F(AscendStoreStagingTest,
+       ParameterModeCanSkipTransferEngineHbmRegistration) {
     constexpr const char *name = "MC_NOF_SKIP_TE_HBM_MR";
     const char *value = std::getenv(name);
-    const auto previous = value ? std::make_optional(std::string(value))
-                                : std::nullopt;
+    const auto previous =
+        value ? std::make_optional(std::string(value)) : std::nullopt;
     for (auto *ptr : {source.data(), destination.data(), second.data()})
         ASSERT_EQ(sender->unregister_buffer(ptr), 0);
 
@@ -788,7 +803,8 @@ TEST_F(AscendStoreStagingTest, ParameterModeCanSkipTransferEngineHbmRegistration
     EXPECT_EQ(probe->unregisters, 1);
 }
 
-TEST_F(AscendStoreStagingTest, NoFCleanupDoesNotSkipAscendRegistrationProtocol) {
+TEST_F(AscendStoreStagingTest,
+       NoFCleanupDoesNotSkipAscendRegistrationProtocol) {
     auto probe = std::make_shared<RegistrationProbe>();
     AscendStoreTestPeer::EnableDirect(*sender, probe);
     EXPECT_EQ(AscendStoreTestPeer::CleanupNoFRegistrations(*sender),
@@ -797,7 +813,8 @@ TEST_F(AscendStoreStagingTest, NoFCleanupDoesNotSkipAscendRegistrationProtocol) 
 
     ASSERT_EQ(sender->tearDownAll(), 0);
     EXPECT_EQ(probe->unregisters, 3);
-    EXPECT_EQ(AscendStoreTestPeer::CleanupNoFRegistrations(*sender), ErrorCode::OK);
+    EXPECT_EQ(AscendStoreTestPeer::CleanupNoFRegistrations(*sender),
+              ErrorCode::OK);
 }
 
 TEST_F(AscendStoreStagingTest, TeardownReportsUnconfirmedNoFCleanup) {
@@ -808,9 +825,11 @@ TEST_F(AscendStoreStagingTest, TeardownReportsUnconfirmedNoFCleanup) {
     ASSERT_EQ(sender->register_buffer(source.data(), source.size()), 0);
     probe->fail_unregister = true;
 
-    EXPECT_EQ(sender->tearDownAll(), static_cast<int>(ErrorCode::INTERNAL_ERROR));
+    EXPECT_EQ(sender->tearDownAll(),
+              static_cast<int>(ErrorCode::INTERNAL_ERROR));
     EXPECT_EQ(probe->unregisters, 1);
-    EXPECT_EQ(sender->tearDownAll(), static_cast<int>(ErrorCode::INTERNAL_ERROR));
+    EXPECT_EQ(sender->tearDownAll(),
+              static_cast<int>(ErrorCode::INTERNAL_ERROR));
     EXPECT_EQ(probe->unregisters, 1);
     EXPECT_EQ(sender->setup_real("127.0.0.1", "P2PHANDSHAKE", 0, 64 << 10,
                                  "tcp", "", master.master_address()),
@@ -841,8 +860,9 @@ TEST_F(AscendStoreStagingTest, NoFHostModeRejectsUnregisteredDeviceBuffers) {
 
     EXPECT_EQ(sender->register_buffer(destination.data(), destination.size()),
               static_cast<int>(ErrorCode::INVALID_PARAMS));
-    EXPECT_EQ(sender->register_host_pool(destination.data(), destination.size()),
-              static_cast<int>(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(
+        sender->register_host_pool(destination.data(), destination.size()),
+        static_cast<int>(ErrorCode::INVALID_PARAMS));
     EXPECT_EQ(probe->device_registrations, prior_registrations);
     EXPECT_EQ(probe->host_registrations, 0);
 }
@@ -883,8 +903,8 @@ class HostRoundTripInitiator final : public RegistrationProbe {
                   uint64_t, uint64_t bytes, NofIOOp op, NofIOAdaptor *adaptor,
                   size_t buffer_offset) override {
         if (!vector_io || pending_ || op != NofIOOp::kWrite ||
-            bytes != storage.size() || buffer_offset != 0 ||
-            !sgl || sgl->BufferCount() != 2)
+            bytes != storage.size() || buffer_offset != 0 || !sgl ||
+            sgl->BufferCount() != 2)
             return -EINVAL;
         NofSglCursor cursor(sgl, buffer_offset, bytes);
         cursor.Reset(0);
@@ -928,8 +948,8 @@ TEST_F(AscendStoreStagingTest, NoFDeviceSlicesUseVectorIoForDisjointBuffers) {
                                 initiator);
     Replica::Descriptor replica{};
     replica.status = ReplicaStatus::COMPLETE;
-    replica.descriptor_variant = NoFDescriptor{
-        {block, 0, "nof", "mock-nof-endpoint"}, block, block};
+    replica.descriptor_variant =
+        NoFDescriptor{{block, 0, "nof", "mock-nof-endpoint"}, block, block};
 
     std::vector<Slice> mixed{{device_buffer.data(), block / 2},
                              {host_buffer.data(), block / 2}};
@@ -943,8 +963,9 @@ TEST_F(AscendStoreStagingTest, NoFDeviceSlicesUseVectorIoForDisjointBuffers) {
     EXPECT_FALSE(submitter.submit(replica, unaligned, TransferRequest::WRITE));
     EXPECT_EQ(initiator->storage.front(), '\0');
 
-    std::vector<Slice> contiguous{{device_buffer.data(), block / 2},
-                                  {device_buffer.data() + block / 2, block / 2}};
+    std::vector<Slice> contiguous{
+        {device_buffer.data(), block / 2},
+        {device_buffer.data() + block / 2, block / 2}};
     auto write = submitter.submit(replica, contiguous, TransferRequest::WRITE);
     ASSERT_TRUE(write.has_value());
     ASSERT_EQ(write->get(), ErrorCode::OK);
@@ -984,8 +1005,8 @@ TEST(AscendNofHostBuffersTest, ChecksReplicaGeometryBeforeNoFSubmission) {
 
     Replica::Descriptor replica{};
     replica.status = ReplicaStatus::COMPLETE;
-    replica.descriptor_variant = NoFDescriptor{
-        {block, 0, "nof", "mock-nof-endpoint"}, block - 1, block};
+    replica.descriptor_variant =
+        NoFDescriptor{{block, 0, "nof", "mock-nof-endpoint"}, block - 1, block};
     auto &nof = replica.get_nof_descriptor();
     auto result = submitter.GetNofIoRequirements(replica, block - 1);
     ASSERT_TRUE(result.has_value());
@@ -1019,7 +1040,8 @@ TEST(AscendNofHostBuffersTest, ChecksReplicaGeometryBeforeNoFSubmission) {
     EXPECT_FALSE(submitter.submit(replica, unaligned, TransferRequest::WRITE));
     // This initiator cannot supply padding for a partial final block.
     std::vector<Slice> short_write{{host.data(), block - 1}};
-    EXPECT_FALSE(submitter.submit(replica, short_write, TransferRequest::WRITE));
+    EXPECT_FALSE(
+        submitter.submit(replica, short_write, TransferRequest::WRITE));
     EXPECT_EQ(initiator->vector_writes, 0);
     EXPECT_EQ(initiator->storage.front(), '\0');
 }
@@ -1037,18 +1059,18 @@ TEST(AscendNofHostBuffersTest, NonSglBackendRequiresContiguousHostSlices) {
                                 initiator);
     Replica::Descriptor replica{};
     replica.status = ReplicaStatus::COMPLETE;
-    replica.descriptor_variant = NoFDescriptor{
-        {block, 0, "nof", "mock-nof-endpoint"}, block, block};
+    replica.descriptor_variant =
+        NoFDescriptor{{block, 0, "nof", "mock-nof-endpoint"}, block, block};
 
     std::vector<Slice> too_short{{host.data(), block / 2}};
     EXPECT_FALSE(submitter.submit(replica, too_short, TransferRequest::WRITE));
     std::vector<Slice> disjoint{{host.data(), block / 2},
-                               {host.data() + block, block / 2}};
+                                {host.data() + block, block / 2}};
     EXPECT_FALSE(submitter.submit(replica, disjoint, TransferRequest::WRITE));
     EXPECT_EQ(initiator->storage.front(), '\0');
 
     std::vector<Slice> contiguous{{host.data(), block / 2},
-                                 {host.data() + block / 2, block / 2}};
+                                  {host.data() + block / 2, block / 2}};
     auto write = submitter.submit(replica, contiguous, TransferRequest::WRITE);
     ASSERT_TRUE(write.has_value());
     ASSERT_EQ(write->get(), ErrorCode::OK);

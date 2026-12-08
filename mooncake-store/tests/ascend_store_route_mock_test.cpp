@@ -55,8 +55,8 @@ bool RejectsRouteSetup(const SetupOptions& options) {
     if (!output || setenv("MOONCAKE_CONFIG_PATH", path.c_str(), 1) != 0 ||
         setenv("MC_STORE_NOF_HOST_STAGING", "0", 1) != 0)
         return false;
-    for (const char* flag : {"MC_USE_TENT", "MC_USE_TEV1", "MC_FORCE_TCP",
-                             "MC_FORCE_SHM"}) {
+    for (const char* flag :
+         {"MC_USE_TENT", "MC_USE_TEV1", "MC_FORCE_TCP", "MC_FORCE_SHM"}) {
         if (unsetenv(flag) != 0) return false;
     }
     if (options.force_transport && setenv(options.force_transport, "1", 1) != 0)
@@ -64,8 +64,8 @@ bool RejectsRouteSetup(const SetupOptions& options) {
     test_support::RedirectAscendSysfs(tree.root.c_str());
 
     auto client = RealClient::create();
-    const auto engine = options.shared_engine ? std::make_shared<TransferEngine>()
-                                              : nullptr;
+    const auto engine =
+        options.shared_engine ? std::make_shared<TransferEngine>() : nullptr;
     const int result = client->setup_real(
         "127.0.0.1", "P2PHANDSHAKE", options.global_size, options.local_size,
         "rdma", "", "127.0.0.1:1", engine, options.ipc_path, options.offload);
@@ -88,11 +88,12 @@ TEST(AscendStoreRouteDeathTest, RejectsMemoryAndFileOffloadWithoutLocalPool) {
 }
 
 TEST(AscendStoreRouteDeathTest, RejectsTransportOverrides) {
-    for (const char* flag : {"MC_USE_TENT", "MC_USE_TEV1", "MC_FORCE_TCP",
-                             "MC_FORCE_SHM"}) {
+    for (const char* flag :
+         {"MC_USE_TENT", "MC_USE_TEV1", "MC_FORCE_TCP", "MC_FORCE_SHM"}) {
         SCOPED_TRACE(flag);
-        EXPECT_EXIT(std::exit(RejectsRouteSetup({.force_transport = flag}) ? 0 : 1),
-                    ::testing::ExitedWithCode(0), "independent classic RDMA");
+        EXPECT_EXIT(
+            std::exit(RejectsRouteSetup({.force_transport = flag}) ? 0 : 1),
+            ::testing::ExitedWithCode(0), "independent classic RDMA");
     }
 }
 

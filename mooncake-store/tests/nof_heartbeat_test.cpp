@@ -40,8 +40,8 @@ constexpr size_t kDefaultNoFSegmentSize = 1024 * 1024 * 16;
         }
         std::exit(expected_error.empty() ? 0 : 1);
     } catch (const std::invalid_argument& error) {
-        std::exit(!expected_error.empty() && expected_error == error.what() ? 0
-                                                                           : 1);
+        std::exit(
+            !expected_error.empty() && expected_error == error.what() ? 0 : 1);
     }
 }
 

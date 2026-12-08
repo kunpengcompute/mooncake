@@ -92,7 +92,8 @@ TEST(RdmaInstallDeathTest, InvalidAscendConfigStopsBeforeOpeningDevices) {
                 std::exit(1);
             int result;
             {
-                auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+                auto metadata =
+                    std::make_shared<TransferMetadata>(P2PHANDSHAKE);
                 auto topology = std::make_shared<Topology>();
                 std::string local_name = "ascend-invalid-config";
                 RdmaTransport transport;
@@ -111,11 +112,13 @@ TEST(RdmaInstallDeathTest, BracketsIpv6BindAddressAndPreservesPort) {
                 std::exit(1);
             bool valid;
             {
-                auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+                auto metadata =
+                    std::make_shared<TransferMetadata>(P2PHANDSHAKE);
                 auto topology = std::make_shared<Topology>();
                 std::string local_name = "127.0.0.1:12345";
                 RdmaTransport transport;
-                const int result = transport.install(local_name, metadata, topology);
+                const int result =
+                    transport.install(local_name, metadata, topology);
                 valid = result == ERR_DEVICE_NOT_FOUND &&
                         RdmaTransportTestPeer::rdmaServerName(transport) ==
                             "[2001:db8::17]:12345";

@@ -25,8 +25,8 @@ class MockRnicTree {
     }
 
     bool Write(const std::string& path, const std::string& value) const {
-        const auto file = std::filesystem::path(root) / "mock-rnic" / "ports" /
-                          path;
+        const auto file =
+            std::filesystem::path(root) / "mock-rnic" / "ports" / path;
         std::filesystem::create_directories(file.parent_path());
         std::ofstream output(file);
         output << value;

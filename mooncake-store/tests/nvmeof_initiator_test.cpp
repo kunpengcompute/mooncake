@@ -284,7 +284,8 @@ TEST_P(NofWorkerVectorTest, VectorBuffersKeepOffsetsAcrossChunks) {
         auto state = std::make_shared<NofOperationState>();
         NofTask task(seg, nullptr, offset, size, NofIOOp::kWrite, state);
         ASSERT_NO_FATAL_FAILURE(SetPayload(
-            task, {{first.data(), first.size()}, {second.data(), second.size()}},
+            task,
+            {{first.data(), first.size()}, {second.data(), second.size()}},
             *mock));
         pool.submitTask(std::move(task));
         state->wait_for_completion();
@@ -348,7 +349,8 @@ TEST(NofLogicalSlicesTest, RejectsInvalidSlicesAndInsufficientCapacity) {
     EXPECT_FALSE(BuildNofLogicalSlices({{buffer.data(), 8}}, 8, nullptr));
     EXPECT_FALSE(BuildNofLogicalSlices({{nullptr, 8}}, 8, &output));
     EXPECT_FALSE(BuildNofLogicalSlices({{buffer.data(), 0}}, 8, &output));
-    EXPECT_FALSE(BuildNofLogicalSlices({{buffer.data(), SIZE_MAX}}, 8, &output));
+    EXPECT_FALSE(
+        BuildNofLogicalSlices({{buffer.data(), SIZE_MAX}}, 8, &output));
     EXPECT_FALSE(BuildNofLogicalSlices({{buffer.data(), 8}}, 9, &output));
     EXPECT_TRUE(output.empty());
 }

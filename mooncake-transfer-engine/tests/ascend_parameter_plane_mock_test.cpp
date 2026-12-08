@@ -49,7 +49,7 @@ extern "C" aclError aclrtPointerGetAttributes(const void*,
                                               aclrtPtrAttributes* attr) {
     if (fail_pointer_query) return static_cast<aclError>(1);
     attr->location.type = host_pointer ? ACL_MEM_LOCATION_TYPE_HOST
-                                      : ACL_MEM_LOCATION_TYPE_DEVICE;
+                                       : ACL_MEM_LOCATION_TYPE_DEVICE;
     attr->location.id = pointer_device;
     return ACL_SUCCESS;
 }
@@ -160,7 +160,8 @@ TEST(AscendMockRouteDeathTest, LooksUpPhysicalDeviceAndRejectsMissingRnic) {
     constexpr auto missing_rnic =
         R"({"17":{"rdma_device":"mooncake-test-nonexistent-rnic","rdma_ip":"192.0.2.17"}})";
     EXPECT_EXIT(CheckMockRouteInitialization(missing_rnic, -ENODEV),
-                testing::ExitedWithCode(0), "Configured RDMA device does not exist");
+                testing::ExitedWithCode(0),
+                "Configured RDMA device does not exist");
 }
 
 TEST(AscendMockRouteDeathTest, ParameterPlaneCachesRoutingFailure) {
@@ -179,8 +180,13 @@ TEST(AscendMockRouteDeathTest, ParameterPlaneCachesRoutingFailure) {
         testing::ExitedWithCode(0), "");
 }
 
-enum class RouteCandidates { SingleIpv4, ExplicitIpv6, Missing, Ambiguous,
-                             TransportBind };
+enum class RouteCandidates {
+    SingleIpv4,
+    ExplicitIpv6,
+    Missing,
+    Ambiguous,
+    TransportBind
+};
 
 bool CheckSyntheticRoute(RouteCandidates scenario) {
     test_support::MockRnicTree tree;
@@ -193,16 +199,18 @@ bool CheckSyntheticRoute(RouteCandidates scenario) {
         return false;
 
     const bool check_transport = scenario == RouteCandidates::TransportBind;
-    const bool ipv6 = scenario == RouteCandidates::ExplicitIpv6 || check_transport;
+    const bool ipv6 =
+        scenario == RouteCandidates::ExplicitIpv6 || check_transport;
     const bool missing = scenario == RouteCandidates::Missing;
     const bool ambiguous = scenario == RouteCandidates::Ambiguous;
     if (ipv6 && !tree.AddGid(2, 7, "2001:db8::17\n")) return false;
     if (ambiguous && !tree.AddGid(2, 8, "::ffff:192.0.2.17\n")) return false;
     if (missing && !tree.Write("2/gids/3", "::ffff:192.0.2.99\n")) return false;
 
-    const char* devices = ipv6
-        ? R"({"17":{"rdma_device":"mock-rnic","rdma_ip":"2001:db8::17","rdma_port":2,"gid_index":7}})"
-        : R"({"17":{"rdma_device":"mock-rnic","rdma_ip":"192.0.2.17"}})";
+    const char* devices =
+        ipv6
+            ? R"({"17":{"rdma_device":"mock-rnic","rdma_ip":"2001:db8::17","rdma_port":2,"gid_index":7}})"
+            : R"({"17":{"rdma_device":"mock-rnic","rdma_ip":"192.0.2.17"}})";
     SetMockRouteConfig(devices);
     test_support::RedirectAscendSysfs(tree.root.c_str());
     auto& routing = AscendStorageConfig::GetInstance();
@@ -226,29 +234,36 @@ bool CheckSyntheticRoute(RouteCandidates scenario) {
     RdmaTransport transport;
     const int install = transport.install(label, metadata, topology);
     return install == ERR_DEVICE_NOT_FOUND &&
-           RdmaTransportTestPeer::rdmaServerName(transport) == "[2001:db8::17]:12345";
+           RdmaTransportTestPeer::rdmaServerName(transport) ==
+               "[2001:db8::17]:12345";
 }
 
 TEST(AscendMockRouteDeathTest, SelectsUniqueIpv4MappedGid) {
-    EXPECT_EXIT(std::exit(CheckSyntheticRoute(RouteCandidates::SingleIpv4) ? 0 : 1),
-                testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(
+        std::exit(CheckSyntheticRoute(RouteCandidates::SingleIpv4) ? 0 : 1),
+        testing::ExitedWithCode(0), "");
 }
 
 TEST(AscendMockRouteDeathTest, HonorsExplicitIpv6PortAndGid) {
-    EXPECT_EXIT(std::exit(CheckSyntheticRoute(RouteCandidates::ExplicitIpv6) ? 0 : 1),
-                testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(
+        std::exit(CheckSyntheticRoute(RouteCandidates::ExplicitIpv6) ? 0 : 1),
+        testing::ExitedWithCode(0), "");
 }
 
-TEST(AscendMockRouteDeathTest, RdmaTransportPrefersRouteAddressOverBindOverride) {
-    EXPECT_EXIT(std::exit(CheckSyntheticRoute(RouteCandidates::TransportBind) ? 0 : 1),
-                testing::ExitedWithCode(0), "");
+TEST(AscendMockRouteDeathTest,
+     RdmaTransportPrefersRouteAddressOverBindOverride) {
+    EXPECT_EXIT(
+        std::exit(CheckSyntheticRoute(RouteCandidates::TransportBind) ? 0 : 1),
+        testing::ExitedWithCode(0), "");
 }
 
 TEST(AscendMockRouteDeathTest, RejectsMissingAndAmbiguousGids) {
-    EXPECT_EXIT(std::exit(CheckSyntheticRoute(RouteCandidates::Missing) ? 0 : 1),
-                testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(std::exit(CheckSyntheticRoute(RouteCandidates::Ambiguous) ? 0 : 1),
-                testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(
+        std::exit(CheckSyntheticRoute(RouteCandidates::Missing) ? 0 : 1),
+        testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(
+        std::exit(CheckSyntheticRoute(RouteCandidates::Ambiguous) ? 0 : 1),
+        testing::ExitedWithCode(0), "");
 }
 #endif
 
@@ -293,7 +308,7 @@ class AscendRdmaTransportTest : public AscendRegistrationTest {
         segment->protocol = "rdma";
         RdmaTransportTestPeer::bindMetadata(transport, metadata, name);
         ASSERT_EQ(metadata->addLocalSegment(LOCAL_SEGMENT_ID, name,
-                                             std::move(segment)),
+                                            std::move(segment)),
                   0);
     }
 
@@ -483,12 +498,12 @@ TEST_F(AscendRegistrationTest, RejectsInvalidMrLookupsWithoutRegistering) {
     EXPECT_EQ(plane.GetOrCreateMr(nullptr, memory.data(), 1,
                                   IBV_ACCESS_LOCAL_WRITE, &mr),
               -EINVAL);
-    EXPECT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 1,
-                                  IBV_ACCESS_LOCAL_WRITE, nullptr),
+    EXPECT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 1, IBV_ACCESS_LOCAL_WRITE,
+                                  nullptr),
               -EINVAL);
-    EXPECT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 0,
-                                  IBV_ACCESS_LOCAL_WRITE, &mr),
-              -EINVAL);
+    EXPECT_EQ(
+        plane.GetOrCreateMr(&pd, memory.data(), 0, IBV_ACCESS_LOCAL_WRITE, &mr),
+        -EINVAL);
     EXPECT_EQ(plane.GetOrCreateMr(&pd, memory.data() + memory.size() - 1, 2,
                                   IBV_ACCESS_LOCAL_WRITE, &mr),
               -ENOENT);
@@ -506,9 +521,9 @@ TEST_F(AscendRegistrationTest, CrossWindowRequestRegistersEntireSpan) {
     ASSERT_NE(crossing, nullptr);
     EXPECT_EQ(crossing->addr, address);
     EXPECT_EQ(crossing->length, 128u);
-    ASSERT_EQ(plane.GetOrCreateMr(&pd, address, 128, IBV_ACCESS_LOCAL_WRITE,
-                                  &again),
-              0);
+    ASSERT_EQ(
+        plane.GetOrCreateMr(&pd, address, 128, IBV_ACCESS_LOCAL_WRITE, &again),
+        0);
     EXPECT_EQ(crossing, again);
     ASSERT_EQ(plane.GetOrCreateMr(&pd, memory.data() + 4096, 128,
                                   IBV_ACCESS_LOCAL_WRITE, &adjacent),
@@ -558,7 +573,8 @@ TEST_F(AscendRegistrationTest, ShutdownReleasesAllMrsAndDisablesRegistration) {
     EXPECT_EQ(ub_unregisters, 1);
 }
 
-TEST_F(AscendRegistrationTest, RdmaContextBorrowsUbMrAndReportsCreationFailure) {
+TEST_F(AscendRegistrationTest,
+       RdmaContextBorrowsUbMrAndReportsCreationFailure) {
     ASSERT_EQ(plane.RegisterRegion(memory.data(), memory.size()), 0);
     RdmaTransport transport;
     RdmaTransportTestPeer::bindMetadata(
@@ -570,13 +586,13 @@ TEST_F(AscendRegistrationTest, RdmaContextBorrowsUbMrAndReportsCreationFailure) 
 
     fail_register_mr = true;
     EXPECT_EQ(rdma.registerMemoryRegion(memory.data(), 512,
-                                         IBV_ACCESS_LOCAL_WRITE, export_info),
+                                        IBV_ACCESS_LOCAL_WRITE, export_info),
               ERR_CONTEXT);
     EXPECT_FALSE(RdmaContextTestPeer::hasMemoryRegion(rdma, memory.data()));
 
     fail_register_mr = false;
     ASSERT_EQ(rdma.registerMemoryRegion(memory.data(), 512,
-                                         IBV_ACCESS_LOCAL_WRITE, export_info),
+                                        IBV_ACCESS_LOCAL_WRITE, export_info),
               0);
     ibv_mr* mr = nullptr;
     ASSERT_EQ(plane.GetOrCreateMr(&pd, memory.data(), 512,
@@ -595,15 +611,15 @@ TEST_F(AscendRegistrationTest, RdmaContextBorrowsUbMrAndReportsCreationFailure) 
 
 TEST_F(AscendRdmaTransportTest, RetriesUbCleanupAfterMetadataRemoval) {
     fail_register_ub = true;
-    EXPECT_EQ(transport.registerLocalMemory(memory.data(), 512, "cpu", true,
-                                            false),
-              ERR_CONTEXT);
+    EXPECT_EQ(
+        transport.registerLocalMemory(memory.data(), 512, "cpu", true, false),
+        ERR_CONTEXT);
     EXPECT_FALSE(plane.Contains(memory.data(), 512));
 
     fail_register_ub = false;
-    ASSERT_EQ(transport.registerLocalMemory(memory.data(), 512, "cpu", true,
-                                            false),
-              0);
+    ASSERT_EQ(
+        transport.registerLocalMemory(memory.data(), 512, "cpu", true, false),
+        0);
     ASSERT_TRUE(plane.Contains(memory.data(), 512));
     const auto local = metadata->getSegmentDescByID(LOCAL_SEGMENT_ID);
     ASSERT_NE(local, nullptr);
@@ -633,7 +649,8 @@ TEST_F(AscendRdmaTransportTest, RollsBackUbRegistrationWhenSecondChunkFails) {
               0);
     EXPECT_FALSE(plane.Contains(memory.data(), 512));
     EXPECT_FALSE(RdmaContextTestPeer::hasMemoryRegion(*rdma, memory.data()));
-    EXPECT_TRUE(metadata->getSegmentDescByID(LOCAL_SEGMENT_ID)->buffers.empty());
+    EXPECT_TRUE(
+        metadata->getSegmentDescByID(LOCAL_SEGMENT_ID)->buffers.empty());
     EXPECT_EQ(ub_registers, 1);
     EXPECT_EQ(ub_unregisters, 1);
     EXPECT_EQ(mr_registers, 1);

@@ -165,9 +165,9 @@ TEST_F(NofPageRegistryTest, BusyPoolSpanOnlyBorrowsActuallyBusyPages) {
 TEST_F(NofPageRegistryTest, NestedBusySplitsDoNotConstrainFollowingSpan) {
     const auto base = reinterpret_cast<uintptr_t>(PageAddr(0));
     fake_.busy_pages.insert(base + 5 * kPage);
-    ASSERT_EQ(registry_.RegisterPool(owner_a_, PageAddr(0), 8 * kPage,
-                                     6 * kPage),
-              ErrorCode::OK);
+    ASSERT_EQ(
+        registry_.RegisterPool(owner_a_, PageAddr(0), 8 * kPage, 6 * kPage),
+        ErrorCode::OK);
     const std::map<uintptr_t, size_t> expected{{base, 3 * kPage},
                                                {base + 3 * kPage, kPage},
                                                {base + 4 * kPage, kPage},

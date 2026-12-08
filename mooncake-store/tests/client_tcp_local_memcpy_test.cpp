@@ -536,6 +536,29 @@ TEST_F(TcpLocalMemcpyAutoEnableTest, MemoryOnlyBatchPutDoesNotInvokeNofStager) {
 }
 
 #ifdef USE_NOF
+TEST_F(TcpLocalMemcpyAutoEnableTest, BatchPutIgnoresNegativeReplicaCounts) {
+    runtime_ = CreateRuntime("127.0.0.1:" + std::to_string(getFreeTcpPort()),
+                             "P2PHANDSHAKE");
+    ASSERT_NE(runtime_.client, nullptr);
+    EnvGuard memory_replicas("MC_STORE_REPLICA_NUM");
+    EnvGuard nof_replicas("MC_STORE_NOF_REPLICA_NUM");
+    ASSERT_EQ(setenv("MC_STORE_REPLICA_NUM", "-1", 1), 0);
+    ASSERT_EQ(setenv("MC_STORE_NOF_REPLICA_NUM", " \t-1", 1), 0);
+
+    // Same-node writes require exactly one memory replica and no NoF replica.
+    ReplicateConfig config;
+    config.prefer_alloc_in_same_node = true;
+    auto* byte = static_cast<char*>(runtime_.io_allocator->allocate(1));
+    ASSERT_NE(byte, nullptr);
+    *byte = 'x';
+    std::vector<std::vector<Slice>> slices{{{byte, 1}}};
+    const auto result =
+        runtime_.client->BatchPut({"negative_replica_counts"}, slices, config);
+    runtime_.io_allocator->deallocate(byte, 1);
+    ASSERT_EQ(result.size(), 1u);
+    EXPECT_TRUE(result.front().has_value());
+}
+
 TEST_F(TcpLocalMemcpyAutoEnableTest,
        NoFStagingFailuresPreserveMemoryAndRevokeOnlyFailedReplicas) {
     EnvGuard memory_replicas("MC_STORE_REPLICA_NUM");

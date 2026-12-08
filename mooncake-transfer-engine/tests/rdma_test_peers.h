@@ -30,6 +30,10 @@ namespace mooncake {
 
 class RdmaTransportTestPeer {
    public:
+    static const std::string &rdmaServerName(const RdmaTransport &transport) {
+        return transport.rdma_server_name_;
+    }
+
     static void bindMetadata(RdmaTransport &transport,
                              std::shared_ptr<TransferMetadata> metadata,
                              std::string local_server_name) {

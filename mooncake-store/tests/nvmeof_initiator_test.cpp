@@ -116,6 +116,15 @@ class MockInitiator : public NVMeoFInitiator {
 
 class VectorMockInitiator : public MockInitiator {
    public:
+    int AcquirePadding(size_t size, bool, void** ptr,
+                       std::shared_ptr<void>* owner) override {
+        if (!allow_padding || size > padding.size()) return -ENOTSUP;
+        *ptr = padding.data();
+        *owner = nullptr;
+        ++padding_requests;
+        return 0;
+    }
+
     int SubmitIOV(NofSegmentHandle* handle,
                   const std::shared_ptr<const NofSgl>& sgl,
                   uint64_t byte_offset, uint64_t byte_length, NofIOOp op,
@@ -144,8 +153,11 @@ class VectorMockInitiator : public MockInitiator {
     }
     std::vector<uint8_t> received;
     size_t vector_calls{0};
+    bool allow_padding{false};
+    size_t padding_requests{0};
 
    private:
+    alignas(4096) std::array<uint8_t, 4096> padding{};
     template <typename Next>
     int SubmitVector(NofSegmentHandle* handle, uint64_t byte_offset,
                      uint64_t byte_length, NofIOOp op, NofIOAdaptor* adaptor,
@@ -177,7 +189,9 @@ class VectorMockInitiator : public MockInitiator {
 };
 
 #ifdef USE_NOF
-TEST(NofClientTest, BatchPutAndGetWithDiscontiguousSlices) {
+class NofClientSlicesTest : public testing::TestWithParam<size_t> {};
+
+TEST_P(NofClientSlicesTest, BatchPutAndGetWithDiscontiguousSlices) {
     EmbeddedMaster master;
     ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
 
@@ -192,6 +206,7 @@ TEST(NofClientTest, BatchPutAndGetWithDiscontiguousSlices) {
                     .has_value());
 
     auto initiator = std::make_shared<VectorMockInitiator>();
+    initiator->allow_padding = true;
     initiator->received.resize(segment.size);
     auto client = Client::Create("127.0.0.1", "P2PHANDSHAKE", "tcp",
                                  std::nullopt, master.master_address(), nullptr,
@@ -200,13 +215,14 @@ TEST(NofClientTest, BatchPutAndGetWithDiscontiguousSlices) {
 
     // An object spans two buffers, with an untouched gap in the middle.
     constexpr size_t block = 4096;
+    const size_t tail = block - GetParam();
     alignas(block) std::array<uint8_t, 3 * block> source{}, destination{};
     std::fill_n(source.begin(), block, 0x31);
     std::fill_n(source.begin() + 2 * block, block, 0x72);
     destination.fill(0xff);
     const std::vector<std::string> keys{"discontiguous-nof-key"};
     std::vector<std::vector<Slice>> put_slices{
-        {{source.data(), block}, {source.data() + 2 * block, block}}};
+        {{source.data(), block}, {source.data() + 2 * block, tail}}};
     ReplicateConfig config;
     config.replica_num = 0;
     config.nof_replica_num = 1;
@@ -218,21 +234,45 @@ TEST(NofClientTest, BatchPutAndGetWithDiscontiguousSlices) {
     std::unordered_map<std::string, std::vector<Slice>> get_slices{
         {keys.front(),
          {{destination.data(), block},
-          {destination.data() + 2 * block, block}}}};
+          {destination.data() + 2 * block, tail}}}};
     auto get = (*client)->BatchGet(keys, get_slices);
     ASSERT_EQ(get.size(), 1u);
     ASSERT_TRUE(get.front().has_value());
     EXPECT_TRUE(std::equal(source.begin(), source.begin() + block,
                            destination.begin()));
-    EXPECT_TRUE(std::equal(source.begin() + 2 * block, source.end(),
+    EXPECT_TRUE(std::equal(source.begin() + 2 * block,
+                           source.begin() + 2 * block + tail,
                            destination.begin() + 2 * block));
     EXPECT_TRUE(std::all_of(destination.begin() + block,
                             destination.begin() + 2 * block,
                             [](uint8_t byte) { return byte == 0xff; }));
+    EXPECT_TRUE(std::all_of(destination.begin() + 2 * block + tail,
+                            destination.end(),
+                            [](uint8_t byte) { return byte == 0xff; }));
+    EXPECT_EQ(initiator->padding_requests, GetParam() == 0 ? 0u : 2u);
 }
+INSTANTIATE_TEST_SUITE_P(AlignedAndPartialBlocks, NofClientSlicesTest,
+                         testing::Values(0u, 1u, 17u));
 #endif
 
-TEST(NofWorkerPoolTest, VectorBuffersKeepOffsetsAcrossChunks) {
+class NofWorkerVectorTest : public testing::TestWithParam<bool> {
+   protected:
+    void SetPayload(NofTask& task, std::vector<Slice> slices,
+                    VectorMockInitiator& initiator) {
+        if (GetParam()) {
+            std::vector<NofBuffer> buffers;
+            buffers.reserve(slices.size());
+            for (const auto& slice : slices)
+                buffers.push_back({slice.ptr, slice.size});
+            task.sgl = initiator.PrepareIOV(buffers);
+            ASSERT_TRUE(task.sgl);
+        } else {
+            task.slices = std::move(slices);
+        }
+    }
+};
+
+TEST_P(NofWorkerVectorTest, VectorBuffersKeepOffsetsAcrossChunks) {
     auto mock = std::make_shared<VectorMockInitiator>();
     constexpr size_t size = 2 * 1024 * 1024;
     constexpr size_t offset = 8192;
@@ -243,10 +283,10 @@ TEST(NofWorkerPoolTest, VectorBuffersKeepOffsetsAcrossChunks) {
         auto* seg = mock->OpenSegment("vector");
         auto state = std::make_shared<NofOperationState>();
         NofTask task(seg, nullptr, offset, size, NofIOOp::kWrite, state);
-        const NofBuffer buffers[] = {{first.data(), first.size()},
-                                     {second.data(), second.size()}};
-        task.sgl = mock->PrepareIOV(buffers);
-        ASSERT_TRUE(task.sgl);
+        ASSERT_NO_FATAL_FAILURE(SetPayload(
+            task,
+            {{first.data(), first.size()}, {second.data(), second.size()}},
+            *mock));
         pool.submitTask(std::move(task));
         state->wait_for_completion();
         ASSERT_EQ(state->get_result(), ErrorCode::OK);
@@ -261,7 +301,7 @@ TEST(NofWorkerPoolTest, VectorBuffersKeepOffsetsAcrossChunks) {
                             [](auto byte) { return byte == 0; }));
 }
 
-TEST(NofWorkerPoolTest, VectorSubmitFailureCompletesWithoutOutstandingIO) {
+TEST_P(NofWorkerVectorTest, VectorSubmitFailureCompletesWithoutOutstandingIO) {
     auto mock = std::make_shared<VectorMockInitiator>();
     mock->fail_submit_ = true;
     NofWorkerPool pool(mock, 0);
@@ -269,14 +309,15 @@ TEST(NofWorkerPoolTest, VectorSubmitFailureCompletesWithoutOutstandingIO) {
     std::array<uint8_t, 8192> buffer{};
     NofTask task(mock->OpenSegment("failed-vector"), nullptr, 0, buffer.size(),
                  NofIOOp::kWrite, state);
-    const NofBuffer buffers[] = {{buffer.data(), 4096},
-                                 {buffer.data() + 4096, 4096}};
-    task.sgl = mock->PrepareIOV(buffers);
-    ASSERT_TRUE(task.sgl);
+    ASSERT_NO_FATAL_FAILURE(SetPayload(
+        task, {{buffer.data(), 4096}, {buffer.data() + 4096, 4096}}, *mock));
     pool.submitTask(std::move(task));
     state->wait_for_completion();
     EXPECT_EQ(state->get_result(), ErrorCode::TRANSFER_FAIL);
 }
+
+INSTANTIATE_TEST_SUITE_P(CallbacksAndBufferVectors, NofWorkerVectorTest,
+                         testing::Bool());
 
 TEST(NofInterfaceTest, UnsupportedDeviceMemoryDoesNotRegisterHostPages) {
     MockInitiator mock;
@@ -287,6 +328,31 @@ TEST(NofInterfaceTest, UnsupportedDeviceMemoryDoesNotRegisterHostPages) {
     EXPECT_EQ(mock.SubmitIOV(nullptr, mock.PrepareIOV(buffers), 0, 8,
                              NofIOOp::kRead, nullptr),
               -ENOTSUP);
+}
+
+TEST(NofLogicalSlicesTest, TrimsLastSliceToLogicalObjectLength) {
+    std::array<char, 16> buffer{};
+    std::vector<Slice> output;
+    ASSERT_TRUE(BuildNofLogicalSlices(
+        {{buffer.data(), 4}, {buffer.data() + 8, 8}}, 9, &output));
+    ASSERT_EQ(output.size(), 2u);
+    EXPECT_EQ(output[0].ptr, buffer.data());
+    EXPECT_EQ(output[0].size, 4u);
+    EXPECT_EQ(output[1].ptr, buffer.data() + 8);
+    EXPECT_EQ(output[1].size, 5u);
+}
+
+TEST(NofLogicalSlicesTest, RejectsInvalidSlicesAndInsufficientCapacity) {
+    std::array<char, 8> buffer{};
+    std::vector<Slice> output;
+    EXPECT_FALSE(BuildNofLogicalSlices({{buffer.data(), 8}}, 0, &output));
+    EXPECT_FALSE(BuildNofLogicalSlices({{buffer.data(), 8}}, 8, nullptr));
+    EXPECT_FALSE(BuildNofLogicalSlices({{nullptr, 8}}, 8, &output));
+    EXPECT_FALSE(BuildNofLogicalSlices({{buffer.data(), 0}}, 8, &output));
+    EXPECT_FALSE(
+        BuildNofLogicalSlices({{buffer.data(), SIZE_MAX}}, 8, &output));
+    EXPECT_FALSE(BuildNofLogicalSlices({{buffer.data(), 8}}, 9, &output));
+    EXPECT_TRUE(output.empty());
 }
 
 TEST(NofSglCursorTest, ResetAndBoundedRangeCrossBufferBoundary) {

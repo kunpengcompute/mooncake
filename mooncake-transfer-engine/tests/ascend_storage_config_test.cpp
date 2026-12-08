@@ -1,4 +1,10 @@
+#include <cerrno>
+#include <cstdlib>
+
 #include <gtest/gtest.h>
+#if defined(__linux__) && GTEST_HAS_DEATH_TEST
+#include <unistd.h>
+#endif
 #include "transport/rdma_transport/ascend_storage_config.h"
 using namespace mooncake;
 namespace {
@@ -22,6 +28,101 @@ TEST(AscendStorageConfig, Legacy) {
         0);
     EXPECT_EQ(mode, AscendTransferMode::Legacy);
 }
+
+#if defined(__linux__) && GTEST_HAS_DEATH_TEST
+namespace {
+[[noreturn]] void CheckConfigInitialization(const std::string &json,
+                                            int expected_result) {
+    char path[] = "/tmp/mooncake-ascend-config-XXXXXX";
+    const int fd = mkstemp(path);
+    if (fd < 0 || unlink(path) != 0) std::exit(1);
+    if (write(fd, json.data(), json.size()) !=
+        static_cast<ssize_t>(json.size()))
+        std::exit(1);
+    const auto descriptor_path = "/proc/self/fd/" + std::to_string(fd);
+    if (setenv("MOONCAKE_CONFIG_PATH", descriptor_path.c_str(), 1) != 0)
+        std::exit(1);
+
+    auto &config = AscendStorageConfig::GetInstance();
+    const int rc = config.InitializeFromEnvironment();
+    if (unsetenv("MOONCAKE_CONFIG_PATH") != 0) std::exit(1);
+    const int cached_result = config.InitializeFromEnvironment();
+    std::exit(rc == expected_result && cached_result == expected_result &&
+                      config.Mode() == AscendTransferMode::Legacy &&
+                      !config.HasRoute()
+                  ? 0
+                  : 1);
+}
+}  // namespace
+
+TEST(AscendStorageConfigDeathTest, ReadsValidLegacyConfiguration) {
+    EXPECT_EXIT(CheckConfigInitialization("{}", 0),
+                ::testing::ExitedWithCode(0), "");
+}
+
+TEST(AscendStorageConfigDeathTest, CachesInvalidActivePlaneError) {
+    auto root = Config();
+    root["data_plane"]["schema_version"] = 2;
+    EXPECT_EXIT(CheckConfigInitialization(root.toStyledString(), -EINVAL),
+                ::testing::ExitedWithCode(0), "");
+}
+
+#ifndef USE_ASCEND_STAGING
+TEST(AscendStorageConfigDeathTest, ReportsUnavailableStagingSupport) {
+    EXPECT_EXIT(CheckConfigInitialization(Config().toStyledString(), -ENOTSUP),
+                ::testing::ExitedWithCode(0), "");
+}
+#endif
+
+#ifndef USE_ASCEND_NDR
+TEST(AscendStorageConfigDeathTest, ReportsUnavailableParameterPlaneSupport) {
+    auto root = Config();
+    root["ascend_transfer"]["mode"] = "parameter_direct";
+    root["parameter_plane"] = root["data_plane"];
+    root["parameter_plane"]["memory_registration"] = "ub";
+    EXPECT_EXIT(CheckConfigInitialization(root.toStyledString(), -ENOTSUP),
+                ::testing::ExitedWithCode(0), "");
+}
+#endif
+
+TEST(AscendStorageConfigDeathTest, MissingEnvironmentUsesLegacyMode) {
+    EXPECT_EXIT(
+        {
+            if (unsetenv("MOONCAKE_CONFIG_PATH") != 0) std::exit(1);
+            auto &config = AscendStorageConfig::GetInstance();
+            const int rc = config.InitializeFromEnvironment();
+            std::exit(rc == 0 && config.Mode() == AscendTransferMode::Legacy &&
+                              !config.HasRoute()
+                          ? 0
+                          : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST(AscendStorageConfigDeathTest, EmptyConfigFileFailsInitialization) {
+    EXPECT_EXIT(
+        {
+            if (setenv("MOONCAKE_CONFIG_PATH", "/dev/null", 1) != 0)
+                std::exit(1);
+            const auto rc =
+                AscendStorageConfig::GetInstance().InitializeFromEnvironment();
+            std::exit(rc == -EINVAL ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST(AscendStorageConfigDeathTest, UnreadableConfigFileFailsInitialization) {
+    EXPECT_EXIT(
+        {
+            if (setenv("MOONCAKE_CONFIG_PATH", "/proc/self/fd/-1", 1) != 0)
+                std::exit(1);
+            auto &config = AscendStorageConfig::GetInstance();
+            const int rc = config.InitializeFromEnvironment();
+            std::exit(rc == -EINVAL && !config.HasRoute() ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+#endif
 TEST(AscendStorageConfig, PhysicalMappingAndInactivePlane) {
     auto root = Config();
     root["parameter_plane"] = "invalid but inactive";
@@ -103,6 +204,108 @@ TEST(AscendStorageConfig, RejectRouteConflictAndBadAddress) {
     EXPECT_NE(AscendStorageConfig::ParseDevice(
                   root, 7, AscendTransferMode::DataStaging, device),
               0);
+}
+
+TEST(AscendStorageConfig, RejectsInvalidConfigurationShapes) {
+    AscendTransferMode mode;
+    EXPECT_EQ(AscendStorageConfig::ParseMode(Json::Value("rdma"), mode),
+              -EINVAL);
+
+    auto root = Config();
+    root["ascend_transfer"] = "data_staging";
+    EXPECT_EQ(AscendStorageConfig::ParseMode(root, mode), -EINVAL);
+    root["ascend_transfer"] = Json::Value(Json::objectValue);
+    root["ascend_transfer"]["mode"] = 1;
+    EXPECT_EQ(AscendStorageConfig::ParseMode(root, mode), -EINVAL);
+
+    root = Config();
+    root["data_plane"]["strict_route"] = "true";
+    EXPECT_EQ(AscendStorageConfig::ParseMode(root, mode), -EINVAL);
+    root["data_plane"].removeMember("strict_route");
+    ASSERT_EQ(AscendStorageConfig::ParseMode(root, mode), 0);
+    EXPECT_EQ(mode, AscendTransferMode::DataStaging);
+    root["data_plane"]["devices"] = Json::Value(Json::arrayValue);
+    EXPECT_EQ(AscendStorageConfig::ParseMode(root, mode), -EINVAL);
+}
+
+TEST(AscendStorageConfig, RequiresUbRegistrationOnParameterPlane) {
+    auto root = Config();
+    root["ascend_transfer"]["mode"] = "parameter_direct";
+    root["parameter_plane"] = root["data_plane"];
+    AscendTransferMode mode;
+    EXPECT_EQ(AscendStorageConfig::ParseMode(root, mode), -EINVAL);
+    root["parameter_plane"]["memory_registration"] = "host";
+    EXPECT_EQ(AscendStorageConfig::ParseMode(root, mode), -EINVAL);
+    root["parameter_plane"]["memory_registration"] = "ub";
+    ASSERT_EQ(AscendStorageConfig::ParseMode(root, mode), 0);
+    EXPECT_EQ(mode, AscendTransferMode::ParameterDirect);
+}
+
+TEST(AscendStorageConfig, ParsesExplicitIpv6Route) {
+    auto root = Config();
+    auto &entry = root["data_plane"]["devices"]["7"];
+    entry["rdma_ip"] = "2001:db8::17";
+    entry["rdma_port"] = 255;
+    entry["gid_index"] = 0;
+
+    AscendStorageDevice device;
+    ASSERT_EQ(AscendStorageConfig::ParseDevice(
+                  root, 7, AscendTransferMode::DataStaging, device),
+              0);
+    EXPECT_EQ(device.rdma_ip, "2001:db8::17");
+    EXPECT_EQ(device.rdma_port, 255);
+    EXPECT_EQ(device.gid_index, 0);
+}
+
+TEST(AscendStorageConfig, DeviceSelectionRequiresMatchingNonLegacyMode) {
+    const auto root = Config();
+    AscendStorageDevice device;
+    EXPECT_EQ(AscendStorageConfig::ParseDevice(
+                  root, 7, AscendTransferMode::ParameterDirect, device),
+              -EINVAL);
+    EXPECT_EQ(AscendStorageConfig::ParseDevice(
+                  root, -1, AscendTransferMode::DataStaging, device),
+              -EINVAL);
+    EXPECT_EQ(
+        AscendStorageConfig::ParseDevice(Json::Value(Json::objectValue), 7,
+                                         AscendTransferMode::Legacy, device),
+        -EINVAL);
+}
+
+TEST(AscendStorageConfig, LegacyDeviceNameMayBeEmptyButMustBeString) {
+    auto root = Config();
+    AscendStorageDevice device;
+    root["device_name"] = 7;
+    EXPECT_EQ(AscendStorageConfig::ParseDevice(
+                  root, 7, AscendTransferMode::DataStaging, device),
+              -EINVAL);
+    root["device_name"] = "";
+    ASSERT_EQ(AscendStorageConfig::ParseDevice(
+                  root, 7, AscendTransferMode::DataStaging, device),
+              0);
+    EXPECT_EQ(device.rdma_device, "hns_data_7");
+}
+
+TEST(AscendStorageConfig, RejectsInvalidRouteFields) {
+    const struct {
+        const char *field;
+        Json::Value value;
+    } cases[] = {{"rdma_port", "1"},    {"rdma_port", 0},  {"rdma_port", 256},
+                 {"gid_index", "0"},    {"gid_index", -1}, {"rdma_device", ""},
+                 {"rdma_device", "a/b"}};
+
+    for (const auto &test : cases) {
+        SCOPED_TRACE(test.field);
+        SCOPED_TRACE(test.value.toStyledString());
+        auto root = Config();
+        root["data_plane"]["devices"]["7"][test.field] = test.value;
+        AscendStorageDevice device;
+        device.rdma_device = "previous_device";
+        EXPECT_EQ(AscendStorageConfig::ParseDevice(
+                      root, 7, AscendTransferMode::DataStaging, device),
+                  -EINVAL);
+        EXPECT_EQ(device.rdma_device, "previous_device");
+    }
 }
 
 #include "transport/rdma_transport/ascend_parameter_plane.h"

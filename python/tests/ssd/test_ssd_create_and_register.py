@@ -44,6 +44,29 @@ def test_registration_requires_master_address(phase_args):
     assert error.value.code == 2
 
 
+@pytest.mark.parametrize("phase_args", [[], ["--skip-register"]])
+def test_custom_rpc_socket_requires_skip_create(phase_args, capsys):
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "mooncake_ssd_create_and_register",
+            "--master_server_address",
+            "127.0.0.1:50051",
+            "--spdk_target_info",
+            "ip:127.0.0.1 path:/home/spdk",
+            "--spdk_target_info",
+            "ip:127.0.0.1 path:/home/spdk sock:/tmp/custom.sock",
+            *phase_args,
+        ],
+    ):
+        with pytest.raises(SystemExit) as error:
+            parse_arguments()
+
+    assert error.value.code == 2
+    assert "sock: requires --skip-create" in capsys.readouterr().err
+
+
 def test_ssh_connect_uses_requested_port():
     creator = SPDKTgtCreator(["ip:127.0.0.1 path:/home/spdk"], port=2222)
 

@@ -105,6 +105,25 @@ def test_discovery_without_pci_keeps_all_namespaces(register):
     ]
 
 
+def test_discovery_continues_after_custom_socket_failure(register, caplog):
+    failed_target = "ip:127.0.0.1 path:/spdk sock:/tmp/unavailable.sock"
+    prepare_discovery(register, "ip:127.0.0.1 path:/spdk")
+    register.spdk_targets.insert(0, failed_target)
+    discover = register._execute_ssh_command.side_effect
+
+    def rpc(ip, command, path):
+        if " -s /tmp/unavailable.sock " in command:
+            raise RuntimeError("RPC unavailable")
+        return discover(ip, command, path)
+
+    register._execute_ssh_command.side_effect = rpc
+
+    configs = register._get_remote_ssd_info("master:50051")
+
+    assert [cfg["nsid"] for cfg in configs] == [1, 2]
+    assert "RPC socket: /tmp/unavailable.sock): RPC unavailable" in caplog.text
+
+
 def test_native_registration_uses_reported_sector_size_or_512(register, monkeypatch):
     prepare_discovery(register, "ip:127.0.0.1 path:/spdk")
     register.config_list = register._get_remote_ssd_info("master:50051")

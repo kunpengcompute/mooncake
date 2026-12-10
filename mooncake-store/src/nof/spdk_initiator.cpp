@@ -420,7 +420,6 @@ class NofSegmentHandle {
     uint32_t nsid{0};
     uint32_t block_size{0};
     uint64_t capacity{0};
-    int64_t last_poll_error{0};
     bool is_rdma{false};
     spdk_memory_domain* rdma_domain{nullptr};
 #ifdef USE_SPDK_NPU_UB
@@ -487,8 +486,8 @@ class SpdkInitiator::Impl {
 #ifdef USE_SPDK_NPU_UB
         for (auto& [ptr, size] : device_buffers_) {
             if (AscendParameterPlane::GetInstance().UnregisterRegion(ptr))
-                LOG(ERROR) << "Could not release NoF UB registration at "
-                           << ptr;
+                LOG(ERROR) << "Could not release NoF UB registration: bytes="
+                           << size;
         }
         if (npu_domain_) spdk_memory_domain_destroy(npu_domain_);
 #endif
@@ -722,12 +721,6 @@ class SpdkInitiator::Impl {
 #endif
             seg_handle = new_seg.get();
             ns_seg[tr.ns] = std::move(new_seg);
-            if (NoFDebugConfig::IsEnabledAtFirstUse()) {
-                LOG(INFO) << "NoF I/O qpair opened: qpair=" << qpair
-                          << ", ctrlr_key=" << tr.ctrlr_key
-                          << ", nsid=" << tr.ns
-                          << ", src_addr=" << info->src_addr;
-            }
         }
         return seg_handle;
     }
@@ -767,12 +760,6 @@ class SpdkInitiator::Impl {
         const uint32_t lba_count =
             static_cast<uint32_t>(byte_length / block_size);
         if (op != NofIOOp::kRead && op != NofIOOp::kWrite) return -EINVAL;
-        if (op == NofIOOp::kWrite && NoFDebugConfig::IsEnabledAtFirstUse()) {
-            LOG_FIRST_N(INFO, 1)
-                << "NoF first host write: qpair=" << handle->qpair.load()
-                << ", buffer=" << buffer << ", ssd_offset=" << byte_offset
-                << ", bytes=" << byte_length;
-        }
         // SPDK's contiguous RDMA command carries one rkey. When a host
         // payload spans registration pages, submit an SGL so each page can
         // use its own rkey without splitting the NVMe block range.
@@ -780,27 +767,21 @@ class SpdkInitiator::Impl {
         if (handle->is_rdma && byte_length > page_remaining) {
             if (NoFDebugConfig::IsEnabledAtFirstUse()) {
                 LOG_FIRST_N(INFO, 1)
-                    << "NoF host RDMA request spans registration pages: qpair="
-                    << handle->qpair.load() << ", buffer=" << buffer
-                    << ", bytes=" << byte_length
+                    << "NoF host RDMA request spans registration pages: nsid="
+                    << handle->nsid << ", bytes=" << byte_length
                     << ", first_segment_bytes=" << page_remaining;
             }
             const NofBuffer range{buffer, static_cast<size_t>(byte_length)};
             return SubmitIOV(handle, NofSgl::Create({&range, 1}), byte_offset,
                              byte_length, op, adaptor, 0);
         }
-        const int rc = op == NofIOOp::kRead
-                           ? spdk_nvme_ns_cmd_read(
-                                 handle->ns, handle->qpair, buffer, lba,
-                                 lba_count, IOCompleteTrampoline, adaptor, 0)
-                           : spdk_nvme_ns_cmd_write(
-                                 handle->ns, handle->qpair, buffer, lba,
-                                 lba_count, IOCompleteTrampoline, adaptor, 0);
-        if (rc != 0) {
-            LogSubmitError(handle, op, "host", buffer, byte_offset, byte_length,
-                           rc);
-        }
-        return rc;
+        return op == NofIOOp::kRead
+                   ? spdk_nvme_ns_cmd_read(handle->ns, handle->qpair, buffer,
+                                           lba, lba_count, IOCompleteTrampoline,
+                                           adaptor, 0)
+                   : spdk_nvme_ns_cmd_write(handle->ns, handle->qpair, buffer,
+                                            lba, lba_count,
+                                            IOCompleteTrampoline, adaptor, 0);
     }
 
     int SubmitIOV(NofSegmentHandle* handle, uint64_t byte_offset,
@@ -844,14 +825,6 @@ class SpdkInitiator::Impl {
         // explicit interface contract).
         const int64_t rc =
             spdk_nvme_qpair_process_completions(handle->qpair, max_completions);
-        if (rc < 0 && rc != handle->last_poll_error) {
-            LOG(ERROR) << "NoF SPDK qpair poll failed: qpair="
-                       << handle->qpair.load() << ", rc=" << rc
-                       << ", failure_reason="
-                       << spdk_nvme_qpair_get_failure_reason(handle->qpair)
-                       << ", tracked_vector_ios=" << handle->vector_ios.size();
-        }
-        handle->last_poll_error = rc < 0 ? rc : 0;
         // Even synchronous -EFAULT completions are delivered only after the
         // worker has accounted for the successfully submitted I/O.
         DrainVectorCompletions(handle);
@@ -871,7 +844,7 @@ class SpdkInitiator::Impl {
                 !spdk_nvme_cpl_is_error(&io->completion) &&
                 NoFDebugConfig::IsEnabledAtFirstUse()) {
                 LOG_FIRST_N(INFO, 4)
-                    << "NoF HBM read completed: qpair=" << handle->qpair
+                    << "NoF HBM read completed: nsid=" << handle->nsid
                     << ", bytes=" << io->ByteLength();
             }
             IOCompleteTrampoline(&io->adaptor, &io->completion);
@@ -1073,10 +1046,9 @@ class SpdkInitiator::Impl {
         // whole containing page is mapped and hugepage-backed — warn loudly
         // rather than fail silently later inside SPDK.
         if (reinterpret_cast<uintptr_t>(ptr) % kNofRegistrationPageSize != 0) {
-            LOG(WARNING) << "RegisterMemory: ptr " << ptr
-                         << " is not 2MB-aligned; registering the whole "
-                            "containing 2MB pages, which must be mapped "
-                            "and hugepage-backed";
+            LOG(WARNING) << "RegisterMemory: buffer is not 2MB-aligned; "
+                            "registering the whole containing 2MB pages, "
+                            "which must be mapped and hugepage-backed";
         }
         // Registrations are charged per initiator instance via owner_token_.
         auto& registry = GetNofRegistryBundle().registry;
@@ -1093,20 +1065,7 @@ class SpdkInitiator::Impl {
             }
             span = span_mib * mib;
         }
-        size_t new_spans = 0;
-        const auto rc =
-            registry.RegisterPool(owner_token_, ptr, size, span, &new_spans);
-        if (rc != ErrorCode::OK) {
-            LOG(ERROR) << "NoF SPDK host registration failed: buffer=" << ptr
-                       << ", bytes=" << size
-                       << ", error_code=" << static_cast<int32_t>(rc);
-        } else if (NoFDebugConfig::IsEnabledAtFirstUse()) {
-            LOG(INFO) << "NoF SPDK host registration succeeded: buffer=" << ptr
-                      << ", bytes=" << size
-                      << ", max_registration_bytes=" << span
-                      << ", new_spdk_spans=" << new_spans;
-        }
-        return rc;
+        return registry.RegisterPool(owner_token_, ptr, size, span);
 #else
         if (host_pool) {
             LOG(ERROR) << "NoF host pool requires spdk_mem_register";
@@ -1206,11 +1165,6 @@ class SpdkInitiator::Impl {
                 : spdk_nvme_ns_cmd_writev_ext(
                       handle->ns, handle->qpair, lba, count, VectorComplete,
                       request, ResetVector, NextVector, &request->opts);
-        if (rc != 0) {
-            LogSubmitError(handle, op, device ? "hbm-sgl" : "host-sgl",
-                           sgl->FirstBuffer().data, byte_offset, byte_length,
-                           rc);
-        }
         if (rc == -EFAULT) return 0;
         if (rc != 0) handle->vector_ios.erase(entry);
         return rc;
@@ -1340,18 +1294,6 @@ class SpdkInitiator::Impl {
     }
 
    private:
-    static void LogSubmitError(NofSegmentHandle* handle, NofIOOp op,
-                               const char* memory_type, const void* buffer,
-                               uint64_t byte_offset, uint64_t byte_length,
-                               int rc) {
-        LOG_EVERY_N(ERROR, 128)
-            << "NoF SPDK submit failed: qpair=" << handle->qpair.load()
-            << ", op=" << (op == NofIOOp::kWrite ? "write" : "read")
-            << ", memory=" << memory_type << ", buffer=" << buffer
-            << ", ssd_offset=" << byte_offset << ", bytes=" << byte_length
-            << ", rc=" << rc;
-    }
-
     bool EnsureEnv() {
         // Locked check-then-set: an unlocked read of a shared_ptr member is
         // a torn-read UB. Cold path, one mutex acquisition is negligible.
@@ -1388,12 +1330,7 @@ class SpdkInitiator::Impl {
             IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ |
                 IBV_ACCESS_REMOTE_WRITE,
             &mr);
-        if (rc) {
-            LOG(ERROR) << "NoF HBM memory translation failed: pd=" << pd
-                       << ", addr=" << addr << ", bytes=" << length
-                       << ", rc=" << rc;
-            return rc;
-        }
+        if (rc) return rc;
         result->size = sizeof(*result);
         result->iov_count = 1;
         result->iov = {addr, length};

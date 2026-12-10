@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <iterator>
+#include <new>
 #include <vector>
 
 namespace mooncake {
@@ -67,74 +68,85 @@ ErrorCode NofPageRegistry::RegisterPool(uint64_t owner, void* ptr, size_t size,
         return ErrorCode::INVALID_PARAMS;
     }
 
-    std::vector<uintptr_t> added;
+    // Keep new owner references separate until commit. Merging these nodes
+    // into the owner on success or quarantine does not allocate.
+    std::set<uintptr_t> added;
+    auto rollback = [&] {
+        while (!added.empty()) {
+            auto last = std::prev(added.end());
+            if (!ReleaseSpanLocked(*last)) {
+                range.end =
+                    std::max(range.end, *last + spans_.at(*last).length);
+                range.spans.merge(added);
+                return ErrorCode::NOF_REGISTRATION_STUCK;
+            }
+            added.erase(last);
+        }
+        discard_empty();
+        return ErrorCode::INTERNAL_ERROR;
+    };
     range.complete = false;
     bool stuck = false;
     std::vector<uintptr_t> split_ends;
-    for (uintptr_t base = first; base < walk_end;) {
-        auto it = spans_.lower_bound(base);
-        if (it == spans_.end() || it->first != base) {
-            const uintptr_t gap_end =
-                it == spans_.end() ? walk_end : std::min(walk_end, it->first);
-            // Only coalesce whole pages inside the supplied allocation.
-            size_t len = kPageSize;
-            if (base >= begin && base < begin + size) {
-                len = std::min({max_span, size_t(gap_end - base),
-                                size_t((begin + size - base) & ~kPageMask)});
-                len = std::max(len, size_t(kPageSize));
-            }
-            while (!split_ends.empty() && split_ends.back() <= base)
-                split_ends.pop_back();
-            if (!split_ends.empty())
-                len = std::min(len, size_t(split_ends.back() - base));
-            int rc = register_fn_(reinterpret_cast<void*>(base), len);
-            while (rc == -EBUSY && len > kPageSize) {
-                // SPDK checks overlap before marking. Only individual pages
-                // returning EBUSY are known to be externally registered.
-                // Bisect to preserve large MRs either side of a busy page.
-                split_ends.push_back(base + len);
-                len = (len / kPageSize / 2) * kPageSize;
-                rc = register_fn_(reinterpret_cast<void*>(base), len);
-            }
-            it = spans_.emplace_hint(it, base, Span{len});
-            if (rc == -EBUSY) {
-                it->second.external = true;
-            } else if (rc != 0) {
-                LOG(ERROR) << "NoF host registration failed: base="
-                           << reinterpret_cast<void*>(base) << " bytes=" << len
-                           << " rc=" << rc;
-                // SPDK may already have marked this range. Clean it once
-                // with the exact address and length originally submitted.
-                if (unregister_fn_(reinterpret_cast<void*>(base), len) != 0) {
-                    it->second.quarantined = true;
-                    ++it->second.references;
-                    range.spans.insert(base);
-                    range.end = std::max(range.end, base + len);
-                    return ErrorCode::NOF_REGISTRATION_STUCK;
+    try {
+        for (uintptr_t base = first; base < walk_end;) {
+            auto it = spans_.lower_bound(base);
+            if (it == spans_.end() || it->first != base) {
+                const uintptr_t gap_end = it == spans_.end()
+                                              ? walk_end
+                                              : std::min(walk_end, it->first);
+                // Only coalesce whole pages inside the supplied allocation.
+                size_t len = kPageSize;
+                if (base >= begin && base < begin + size) {
+                    len =
+                        std::min({max_span, size_t(gap_end - base),
+                                  size_t((begin + size - base) & ~kPageMask)});
+                    len = std::max(len, size_t(kPageSize));
                 }
-                spans_.erase(it);
-                for (auto pos = added.rbegin(); pos != added.rend(); ++pos) {
-                    if (!ReleaseSpanLocked(*pos)) {
-                        range.end =
-                            std::max(range.end, *pos + spans_.at(*pos).length);
-                        return ErrorCode::NOF_REGISTRATION_STUCK;
-                    }
-                    range.spans.erase(*pos);
+                while (!split_ends.empty() && split_ends.back() <= base)
+                    split_ends.pop_back();
+                if (!split_ends.empty())
+                    len = std::min(len, size_t(split_ends.back() - base));
+                // Allocate both records before changing native state. Until
+                // SPDK owns the span, rollback must only remove our bookkeeping
+                // (also true if allocating a split boundary after -EBUSY
+                // fails).
+                std::set<uintptr_t> owner_ref{base};
+                it = spans_.emplace_hint(it, base, Span{len, 1, true});
+                added.merge(owner_ref);
+                int rc = register_fn_(reinterpret_cast<void*>(base), len);
+                while (rc == -EBUSY && len > kPageSize) {
+                    // SPDK checks overlap before marking. Only individual pages
+                    // returning EBUSY are known to be externally registered.
+                    // Bisect to preserve large MRs either side of a busy page.
+                    split_ends.push_back(base + len);
+                    len = (len / kPageSize / 2) * kPageSize;
+                    it->second.length = len;
+                    rc = register_fn_(reinterpret_cast<void*>(base), len);
                 }
-                discard_empty();
-                return ErrorCode::INTERNAL_ERROR;
-            } else if (new_spans) {
-                ++*new_spans;
+                it->second.external = rc == -EBUSY;
+                if (rc != 0 && rc != -EBUSY) {
+                    // SPDK may already have marked the failed span. Roll it
+                    // back first, with the exact length of the last native
+                    // call.
+                    LOG(ERROR) << "NoF host registration failed: bytes=" << len
+                               << " rc=" << rc;
+                    return rollback();
+                }
+                if (rc == 0 && new_spans) {
+                    ++*new_spans;
+                }
+            } else if (!range.spans.count(base)) {
+                added.emplace_hint(added.end(), base);
+                ++it->second.references;
             }
+            stuck |= it->second.quarantined;
+            base += it->second.length;
         }
-
-        if (range.spans.insert(base).second) {
-            ++it->second.references;
-            added.push_back(base);
-        }
-        stuck |= it->second.quarantined;
-        base += it->second.length;
+    } catch (const std::bad_alloc&) {
+        return rollback();
     }
+    range.spans.merge(added);
     range.end = walk_end;
     range.complete = !stuck;
     return stuck ? ErrorCode::NOF_REGISTRATION_STUCK : ErrorCode::OK;
@@ -145,13 +157,15 @@ bool NofPageRegistry::ReleaseSpanLocked(uintptr_t base) {
     auto& span = it->second;
     if (span.quarantined) return false;
     if (span.references == 1) {
-        if (!span.external &&
-            unregister_fn_(reinterpret_cast<void*>(base), span.length) != 0) {
-            LOG(ERROR) << "NoF host unregister failed: base="
-                       << reinterpret_cast<void*>(base)
-                       << " bytes=" << span.length;
-            span.quarantined = true;
-            return false;
+        if (!span.external) {
+            const int rc =
+                unregister_fn_(reinterpret_cast<void*>(base), span.length);
+            if (rc != 0) {
+                span.quarantined = true;
+                LOG(ERROR) << "NoF host unregister failed: bytes="
+                           << span.length << " rc=" << rc;
+                return false;
+            }
         }
         spans_.erase(it);
     } else {

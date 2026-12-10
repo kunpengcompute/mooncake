@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <map>
+#include <new>
 #include <set>
 
 namespace mooncake {
@@ -21,6 +22,7 @@ constexpr uintptr_t kPage = 2ULL << 20;
 struct FakeTranslationTable {
     int RegisterPage(uintptr_t page, size_t len) {
         ++register_calls;
+        if (page == throw_before_mark) throw std::bad_alloc{};
         auto busy = busy_pages.lower_bound(page);
         if (busy != busy_pages.end() && *busy < page + len) return -EBUSY;
         if (fail_pages.count(page)) return -EIO;
@@ -50,6 +52,7 @@ struct FakeTranslationTable {
 
     int register_calls = 0;
     int unregister_calls = 0;
+    uintptr_t throw_before_mark = 0;
     std::map<uintptr_t, int> registered;
     std::map<uintptr_t, size_t> active_lengths;
     std::set<uintptr_t> busy_pages;
@@ -195,6 +198,41 @@ TEST_F(NofPageRegistryTest, PoolFailureRollsBackOrQuarantinesExactSpans) {
     EXPECT_EQ(registry_.Register(owner_b_, PageAddr(5), kPage),
               ErrorCode::NOF_REGISTRATION_STUCK);
     EXPECT_EQ(registry_.UnregisterAll(owner_b_), ErrorCode::INTERNAL_ERROR);
+}
+
+TEST_F(NofPageRegistryTest, AllocationFailureRollsBackOnlyNewReferences) {
+    const auto base = reinterpret_cast<uintptr_t>(PageAddr(0));
+    ASSERT_EQ(registry_.Register(owner_b_, PageAddr(0), kPage), ErrorCode::OK);
+    fake_.throw_before_mark = base + 2 * kPage;
+    EXPECT_EQ(registry_.Register(owner_a_, PageAddr(0), 3 * kPage),
+              ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(fake_.unregister_calls, 1);
+    ASSERT_EQ(fake_.active_lengths.size(), 1u);
+    EXPECT_EQ(fake_.Depth(base), 1);
+
+    fake_.throw_before_mark = 0;
+    ASSERT_EQ(registry_.Register(owner_a_, PageAddr(0), 3 * kPage),
+              ErrorCode::OK);
+    EXPECT_EQ(registry_.UnregisterAll(owner_b_), ErrorCode::OK);
+    EXPECT_EQ(fake_.active_lengths.size(), 3u);
+    EXPECT_EQ(registry_.UnregisterAll(owner_a_), ErrorCode::OK);
+    EXPECT_TRUE(fake_.active_lengths.empty());
+}
+
+TEST_F(NofPageRegistryTest, AllocationFailureKeepsUnreleasedSpanQuarantined) {
+    const auto base = reinterpret_cast<uintptr_t>(PageAddr(0));
+    fake_.throw_before_mark = base + 2 * kPage;
+    fake_.fail_unregister_pages.insert(base);
+    EXPECT_EQ(
+        registry_.RegisterPool(owner_a_, PageAddr(0), 4 * kPage, 2 * kPage),
+        ErrorCode::NOF_REGISTRATION_STUCK);
+    ASSERT_EQ(fake_.active_lengths.size(), 1u);
+    EXPECT_EQ(fake_.active_lengths.at(base), 2 * kPage);
+    EXPECT_EQ(registry_.Register(owner_b_, PageAddr(1), kPage),
+              ErrorCode::NOF_REGISTRATION_STUCK);
+    EXPECT_EQ(registry_.UnregisterAll(owner_a_), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(registry_.UnregisterAll(owner_b_), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(fake_.unregister_calls, 1);
 }
 
 TEST_F(NofPageRegistryTest, AdjacentBuffersShareOnePage) {

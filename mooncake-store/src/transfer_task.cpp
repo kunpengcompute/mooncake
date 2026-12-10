@@ -520,8 +520,7 @@ void NofWorkerPool::submitTask(NofTask task) {
             new_binding = true;
         }
         if (new_binding && IsNofDebugEnabled()) {
-            LOG(INFO) << "nof_worker_bind seg_handle=" << seg
-                      << " worker_idx=" << worker_idx;
+            LOG(INFO) << "nof_worker_bind worker_idx=" << worker_idx;
         }
     }
     if (worker_idx < 0 || worker_idx >= worker_count_) {
@@ -674,7 +673,6 @@ void NofWorkerPool::workerThread(int work_idx) {
                     if (IsNofDebugEnabled()) {
                         LOG(INFO)
                             << "nof_qos_create worker_idx=" << work_idx
-                            << " seg_handle=" << task->seg_handle
                             << " blocks_per_chunk="
                             << seg_to_qos[task->seg_handle]->blocks_per_chunk
                             << " inflight_blocks_limit="
@@ -767,15 +765,7 @@ void NofWorkerPool::workerThread(int work_idx) {
                             }
 #endif
                             LOG(ERROR)
-                                << "work " << work_idx << ", seg "
-                                << task->seg_handle << " submit io fail"
-                                << ", rc=" << ret << ", op="
-                                << (task->op == NofIOOp::kWrite ? "write"
-                                                                : "read")
-                                << ", ssd_offset=" << submit_off
-                                << ", bytes=" << submit_bytes
-                                << ", block_size=" << block_size << ", slices="
-                                << (task->sgl ? task->sgl->BufferCount() : 0);
+                                << "work " << work_idx << " submit io fail";
                             if (task->error_detail.empty()) {
                                 task->error_detail =
                                     "NoF I/O submission failed, rc=" +
@@ -834,7 +824,6 @@ void NofWorkerPool::workerThread(int work_idx) {
                 for (const auto& [seg_handle, nof_qos] : seg_to_qos) {
                     LOG(INFO)
                         << "nof_qos_state worker_idx=" << work_idx
-                        << " seg_handle=" << seg_handle
                         << " inflight_read=" << nof_qos->inflight_blocks[0]
                         << " inflight_write=" << nof_qos->inflight_blocks[1]
                         << " inflight_limit=" << nof_qos->inflight_blocks_limit
@@ -2405,22 +2394,17 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
         ptr_alignment == 0 || handle.buffer_address_ % block_size != 0 ||
         size % block_size != 0 ||
         reinterpret_cast<std::uintptr_t>(ptr) % ptr_alignment != 0) {
-        LOG(ERROR) << "NoF request offset=" << handle.buffer_address_
-                   << ", ptr=" << ptr << ", size=" << size
-                   << " is not aligned to block size " << block_size;
+        LOG(ERROR) << "NoF request alignment violation: ssd_offset="
+                   << handle.buffer_address_ << ", bytes=" << size
+                   << ", block_size=" << block_size
+                   << ", required_ptr_alignment=" << ptr_alignment;
         return std::nullopt;
     }
 
     if (slices) {
-        if (!caps.supports_sgl) {
-            LOG(ERROR) << "NoF backend does not support vector I/O";
-            return std::nullopt;
-        }
+        if (!caps.supports_sgl) return std::nullopt;
         for (const auto& slice : *slices) {
             if (reinterpret_cast<uintptr_t>(slice.ptr) % ptr_alignment) {
-                LOG(ERROR) << "NoF slice address " << slice.ptr
-                           << " is not aligned to " << ptr_alignment
-                           << " bytes";
                 return std::nullopt;
             }
         }

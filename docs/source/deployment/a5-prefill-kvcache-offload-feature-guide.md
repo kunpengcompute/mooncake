@@ -204,7 +204,6 @@ continuing to installation.
    cd /workspace/mooncake
    cmake -S . -B build-direct \
      -DCMAKE_BUILD_TYPE=Release \
-     -DPython3_EXECUTABLE="$(command -v python3)" \
      -DSPDK_ROOT_DIR=/workspace/spdk \
      -DUSE_NOF=ON -DUSE_TENT=OFF \
      -DBUILD_UNIT_TESTS=OFF -DBUILD_BENCHMARK=OFF \
@@ -220,7 +219,6 @@ continuing to installation.
    cd /workspace/mooncake
    cmake -S . -B build-staging \
      -DCMAKE_BUILD_TYPE=Release \
-     -DPython3_EXECUTABLE="$(command -v python3)" \
      -DSPDK_ROOT_DIR=/workspace/spdk \
      -DUSE_NOF=ON -DUSE_TENT=OFF \
      -DBUILD_UNIT_TESTS=OFF -DBUILD_BENCHMARK=OFF \
@@ -431,6 +429,8 @@ Scenarios 2, 3, and 4 use these steps. Run the commands as root on each storage 
    storage setup and go to [Enable KV cache offload](#a5-enable-kv-cache-offload).
 
 ## Use the Feature
+
+See the [parameter reference](#a5-parameters) for build options, configuration fields, launch arguments, and diagnostics.
 
 (a5-enable-kv-cache-offload)=
 ### Enable KV cache offload
@@ -670,7 +670,8 @@ unset MC_FORCE_TCP MC_FORCE_SHM MC_USE_TENT MC_USE_TEV1
 export LMCACHE_CONFIG_FILE="$CONF_DIR/lmcache-data-staging.yaml"
 export MOONCAKE_CONFIG_PATH="$CONF_DIR/mooncake-data-staging.json"
 export MOONCAKE_STORE_BACKEND=cpp MC_NOF_BACKEND=spdk MC_STORE_MEMCPY=1
-unset MC_NOF_SKIP_TE_HBM_MR MC_NOF_DISABLE_HBM_IN_CAPSULE MC_NOF_INFLIGHT_BYTES_LIMIT
+unset MC_NOF_SKIP_TE_HBM_MR MC_NOF_DISABLE_HBM_IN_CAPSULE
+export MC_NOF_INFLIGHT_BYTES_LIMIT=196608
 export MC_NOF_DEBUG=0
 
 vllm serve "$MODEL_PATH" \
@@ -893,7 +894,7 @@ sampling interval.
 
 #### Scenario 2 - LMCache memory + parameter-plane Mooncake NoF SSD
 
-1. Run the scenario 2 startup command and send a new prefix. Verify that `RemoteBackend` initializes, that `Mooncake NDR registered ... HBM regions` appears, and that the SSD target's write byte count increases. To diagnose the write path, set `MC_NOF_DEBUG` to `1` in the startup command. Use `NoF first host write` to verify that the write source buffer is in LMCache DDR.
+1. Run the scenario 2 startup command and send a new prefix. Check that `RemoteBackend` initializes and the worker logs show both `Registered:` for the LMCache DDR pool and `Mooncake NDR registered ... HBM regions` for direct reads. Wait for the save to finish. Verify that TX on the selected parameter-plane port and the target's `bytes_written` increase during the write.
 2. Wait for the cold write to finish and stop vLLM. Keep the Master and target running. Restart vLLM with the parameter-plane cold-read configuration and `kv_consumer`.
 
    ```bash
@@ -960,7 +961,8 @@ sampling interval.
    export LMCACHE_CONFIG_FILE="$CONF_DIR/lmcache-data-staging-cold.yaml"
    export MOONCAKE_CONFIG_PATH="$CONF_DIR/mooncake-data-staging.json"
    export MOONCAKE_STORE_BACKEND=cpp MC_NOF_BACKEND=spdk MC_STORE_MEMCPY=1
-   unset MC_NOF_SKIP_TE_HBM_MR MC_NOF_DISABLE_HBM_IN_CAPSULE MC_NOF_INFLIGHT_BYTES_LIMIT
+   unset MC_NOF_SKIP_TE_HBM_MR MC_NOF_DISABLE_HBM_IN_CAPSULE
+   export MC_NOF_INFLIGHT_BYTES_LIMIT=196608
    export MC_NOF_DEBUG=1
 
    vllm serve "$MODEL_PATH" \
@@ -1027,7 +1029,7 @@ sampling interval.
 
 ### Measure performance
 
-After functional verification, run `ais_bench` with the same input lengths, request order, output length, and concurrency. For cold-read comparisons, keep the model, target count, thresholds, and log level consistent across SSD configurations. To measure the effect of populating local memory after a read, use the same requests and read path. Record the write-back setting, local LMCache hits, and actual SSD read volume.
+After functional verification, run `ais_bench` with the same input lengths, request order, output length, and concurrency. For cold-read comparisons, keep the model, target count, and log level consistent. To measure the effect of populating local memory after a read, use the same requests and read path. Record the write-back setting, local LMCache hits, and actual SSD read volume.
 
 | Metric | How to record it |
 | --- | --- |
@@ -1040,9 +1042,172 @@ After functional verification, run `ais_bench` with the same input lengths, requ
 
 Save one result set for each of the four scenarios. Verify the SSD read and write paths with logs, byte counters, and device mappings. Compare TTFT under the same test conditions.
 
+(a5-parameters)=
+### Parameter reference
+
+#### Scenario settings
+
+Use the values below together. The YAML flags are under `extra_config`. The mode and plane are in the Mooncake JSON. The last column shows the value of `MC_NOF_INFLIGHT_BYTES_LIMIT` in bytes for both normal startup and cold reads.
+
+| Scenario | `mooncake_ndr_read` | `mooncake_nof_only` | Mode and section | In-flight bytes |
+| --- | --- | --- | --- | --- |
+| 1 | `false` | `false` | None | Unset |
+| 2, 4 | `true` | `false` | `parameter_direct` / `parameter_plane` | `1048576` |
+| 3 | `false` | `true` | `data_staging` / `data_plane` | `196608` |
+
+#### LMCache YAML
+
+| Parameter | Setting and effect |
+| --- | --- |
+| `chunk_size`, `save_unfull_chunk` | Store full chunks of `256` tokens with `save_unfull_chunk: false`. Direct reads require a positive multiple of 32 tokens and full chunks. |
+| `local_cpu`, `max_local_cpu_size`, `local_disk` | Enable DDR with `true`, budget `64` GiB per worker, and leave local file storage at `null`. Eight workers budget 512 GiB before other allocations. |
+| `remote_url`, `store_location` | For memory only, use `null` and `LocalCPUBackend`. For SSD, use `mooncakestore://<master-IP>:50088` and `null` so saves can reach both configured backends. |
+| `retrieve_locations` | Lists backends in lookup order. Use `LocalCPUBackend` alone for scenario 1, then add `RemoteBackend` for tiered lookup. Cold tests use only `RemoteBackend` and retain the DDR allocator. |
+| `remote_serde`, `extra_config.save_chunk_meta` | Both SSD paths require `naive` and `false` so a stored object contains only the raw KV payload. |
+| `use_layerwise`, `enable_blending`, `enable_async_loading` | Keep all three `false` for synchronous, whole-chunk reads without layerwise transfer or blending. |
+| `enable_pd`, `enable_p2p` | Disable LMCache's own PD and peer transfers with `false`. In scenario 4, vLLM handles the handoff. |
+| `store_async`, `store_async_max_queue_size` | `true` queues saves in the background. The optional queue limit defaults to `0` (unbounded). A positive task count applies backpressure when the queue fills. |
+| `ascend_flatten_multi_spec`, `ascend_bundle_multi_spec` | Keep both `true` to flatten per-layer entries before registration and retain grouped KV planes during NPU transfer. |
+| `extra_config.save_only_first_rank`, `extra_config.remote_enable_mla_worker_id_as0` | Set both to `false`. Each rank saves KV and retains its own worker ID in remote keys. Direct reads require both settings. |
+| `extra_config.mooncake_ndr_read` | Defaults to `false`. Enable for synchronous reads into registered HBM. The connector requests NoF replicas only. Local DDR hits still use the normal copy path. |
+| `extra_config.mooncake_nof_only` | Defaults to `false`. Enable with `mooncake_ndr_read: false` for NoF replicas and registered LMCache DDR buffers on the data plane. |
+| `extra_config.mooncake_lookup_batch_size` | Optional positive integer, default `256`. Limits keys per `batch_is_exist` call. It controls lookup batching independently of payload reads. |
+| `extra_config.mooncake_nof_read_batch_chunks` | Data-plane read window in chunks, default `16`. Lower it to reduce peak DDR demand. `0` disables windowing. The window requires per-rank saves and LMCache PD disabled. |
+| `enable_scheduler_bypass_lookup`, `blocking_timeout_secs` | Keep scheduler lookup enabled with `false`. The remote backend's blocking wait defaults to `10` seconds. The synchronous direct HBM read has no Python future timeout. |
+
+#### Mooncake JSON and RDMA routes
+
+| Parameter | Setting and effect |
+| --- | --- |
+| `metadata_server`, `protocol`, `local_hostname` | Use `P2PHANDSHAKE` for metadata exchange and `rdma` for storage. Set `local_hostname` to the current inference node's management address (`CLIENT_IP`). |
+| `master_server_address`, `mooncake_master_server_addr` | Set both to `MASTER_ADDR`. The connector maps the legacy field to `master_server_addr` and strips the `mooncake_` prefix from the second field. The prefixed value takes precedence. |
+| `global_segment_size`, `local_buffer_size` | Set both byte counts to `0`. Mooncake contributes no shared memory segment. For data staging, the client uses LMCache's registered host buffers and requires `data_staging_nof_host_buffers=true`. |
+| `replica_num`, `nof_replica_num` | Use `0` memory replicas and `1` NoF SSD replica. In both NoF modes the patched LMCache connector forces the memory count to zero and reads the positive integer `nof_replica_num` (default `1`). |
+| `preferred_segment`, `prefer_alloc_in_same_node`, `enable_ssd_offload`, `tenant_id` | The shared example uses `false` for placement preferences and local file offload, and `default` for the Store tenant. These fields are for Store integrations that consume them. LMCache does not forward these unprefixed fields through its setup dictionary. |
+| `ascend_transfer.mode`, `parameter_plane`, `data_plane` | Match the active plane to the mode and build shown above. Specify the mode explicitly, especially for `data_staging`. |
+| `schema_version`, `network`, `strict_route` | In the active plane use integer `1`, string `"rdma"`, and Boolean `true`. Omitting `strict_route` also enables strict matching. Setting it to `false` fails validation. |
+| `memory_registration` | Required as `"ub"` in `parameter_plane` for HBM registration. Omit in `data_plane`. |
+| `device_name`, `devices` | Leave top-level `device_name` empty. A nonempty value must match the selected device. Key `devices` by physical NPU ID as a string, even if logical device order changes. |
+| `rdma_device`, `rdma_ip` | Required in each device entry. Supply one local IB device name and its local IPv4 or IPv6 source address. Use the target listener IP only as the destination. |
+| `rdma_port` | Optional integer from `1` to `255`. Selects a local active RDMA device port. The target service port `4420` belongs to the listener. |
+| `gid_index` | Optional nonnegative integer. Selects a GID table entry on that port. The GID and its network interface must both match `rdma_ip`. |
+
+Mooncake must find exactly one active port/GID pair. If the device and IP alone give multiple matches, use `hiroce5 gids` and specify one or both optional fields. For example, if physical NPU 0 uses port 1 and GID index 3, replace the entry at `parameter_plane.devices["0"]` with the object below. The same format applies to `data_plane.devices["0"]` with the data-plane NIC and IP.
+
+```json
+{
+  "rdma_device": "hrn5_6",
+  "rdma_ip": "192.168.1.141",
+  "rdma_port": 1,
+  "gid_index": 3
+}
+```
+
+Restart the workers after editing the file. Check `physical_npu`, `device`, `ip`, `port`, and `gid` in each worker's `Store route:` log. For zero matches, check the port state, source IP, and GID mapping inside the container.
+
+#### NoF environment variables and diagnostics
+
+Set these variables before starting the relevant process. Restart it after changing them. For functional checks use `MC_NOF_DEBUG=1`. Restore `0` for timing runs.
+
+Check the first reads after the worker starts. Each process logs at most four HBM read completions and one host read completion at these log sites. Use target byte counters to track subsequent reads.
+
+| Parameter | Setting and effect |
+| --- | --- |
+| `LMCACHE_CONFIG_FILE`, `MOONCAKE_CONFIG_PATH` | Select the worker's YAML and routing JSON. Unset the JSON path in scenario 1. For cold reads change only the YAML path of the two. |
+| `LMCACHE_ASCEND_CPU_ALLOCATOR` | Use `mmap` to map host memory and register it with the Ascend runtime. The default `acl` uses the ACL allocator. The connector separately registers the DDR pool with SPDK. |
+| `MOONCAKE_STORE_BACKEND`, `MC_NOF_BACKEND` | Select the `cpp` Store and `spdk` initiator. `MC_NOF_BACKEND=none` disables NoF even in a NoF build. |
+| `MC_STORE_MEMCPY` | `1` enables local memory copies for eligible Store transfers. The route and connector select the SSD read path. |
+| `MC_NOF_SKIP_TE_HBM_MR` | Default off. Set `1` on the parameter plane so the Store Transfer Engine skips duplicate HBM registration while SPDK registers HBM. Unset on the data plane. |
+| `MC_NOF_DISABLE_HBM_IN_CAPSULE` | Default off. Set `1` at startup on the parameter plane to disable inline payloads for NVMe/RDMA writes from HBM. Requires SPDK support. LMCache still writes from DDR. |
+| `MC_NOF_HOST_MR_SIZE_MB` | Maximum host-pool registration span in MiB, default `256`. Use an even integer from `2` through `256`. Larger spans can reduce the number of memory registrations. This setting applies to the DDR pool. |
+| `MC_NOF_WORKERS` | Positive number of NoF I/O threads per worker pool, default `4`. Account for CPU use across all TP processes. |
+| `MC_NOF_SUBMIT_CHUNK_BYTES` | Maximum bytes per NoF submission, default `131072` (128 KiB). Use a positive multiple of the namespace block size within the target's maximum I/O size. |
+| `MC_NOF_INFLIGHT_BYTES_LIMIT` | Maximum in-flight bytes per NoF I/O thread and segment, counted separately for reads and writes. Set to `1048576` on the parameter plane and `196608` on the data plane. |
+| `MC_NOF_DEBUG`, `MC_NOF_DEBUG_INTERVAL_MS` | Diagnostics default to off. `1` enables NoF diagnostics, including `NoF HBM read completed` or `NoF host read completed`. The positive interval (default `1000` ms) controls periodic queue statistics only. |
+| `LMCACHE_LOG_LEVEL`, `MC_STORE_CLIENT_METRIC` | LMCache defaults to `INFO`. Use `DEBUG` for connector details. Set `MC_STORE_CLIENT_METRIC=1` to enable optional Store client metrics. |
+| `MC_STORE_CLIENT_METRIC_INTERVAL`, `MC_STORE_CLIENT_METRIC_BANDWIDTH` | With client metrics enabled, set the reporting interval in seconds (`0` disables periodic reports) and use `1` to include bandwidth reporting. |
+| `MC_FORCE_TCP`, `MC_FORCE_SHM`, `MC_USE_TENT`, `MC_USE_TEV1` | Unset all four to use the independent classic RDMA engine. The first two are checked for presence, so even `0` can cause setup to fail. |
+| `MOONCAKE_MASTER`, `MOONCAKE_GLOBAL_SEGMENT_SIZE`, `MOONCAKE_ENABLE_EMBEDDED_MASTER` | Clear inherited Master, memory segment, and embedded Master settings. Use the external Master and JSON settings for SSD tests. |
+| `MC_STORE_NOF_HOST_STAGING`, `MC_STORE_REGISTER_SPDK` | Leave unset. These control Mooncake's separate device-buffer staging path and shared-memory registration. LMCache uses `register_host_pool` for its own DDR. |
+| `MC_STORE_REPLICA_NUM`, `MC_STORE_NOF_REPLICA_NUM` | Leave unset. These override the Store's default replica counts for eligible calls. LMCache supplies explicit NoF counts. |
+
+#### SPDK and Mooncake Master
+
+| Parameter | Setting and effect |
+| --- | --- |
+| `PCI_ALLOWED`, `numactl`, `nvmf_tgt` | List only dedicated SSD PCI addresses. `numactl -N` and `-m` select CPU and memory NUMA nodes. `nvmf_tgt -m` selects cores and `-r` sets a unique socket for `rpc.py -s`. |
+| `nvmf_create_transport` | `-t RDMA` selects RDMA. `-q 128` sets I/O queue depth, `-m 127` limits I/O qpairs per controller, and `-a 128` sets admin queue depth. |
+| `nvmf_create_transport` | `-c 4096` limits inline bytes. `-i 131072` and `-u 131072` set maximum I/O size and buffer unit in bytes. `-n 256` supplies shared buffers. |
+| `bdev_nvme_attach_controller`, `nvmf_subsystem_add_ns` | `-b` names the controller, `-t PCIe` selects the transport, and `-a` gives the PCI address. Add each returned bdev to the intended subsystem NQN. |
+| `nvmf_create_subsystem`, `nvmf_subsystem_add_listener` | Use a unique NQN and serial (`-s`). `-m 8` allows eight namespaces. `-a` permits any host on the isolated test network. For the listener, `-a` and `-s` specify the RDMA IP and service port `4420`. |
+| `--rpc_port`, `--master_server_address`, `--spdk_target_info`, `--skip-create` | Use Master RPC port `50088` and the matching `MASTER_ADDR`. Repeat the target argument per socket. `ip` is `TARGET_MGMT_IP` for SSH, `path` is the SPDK directory, and `sock` is the RPC socket. Register existing namespaces without creating targets. |
+| `MC_NOF_TRTYPE`, `MC_NOF_IOVA_MODE` | Use the default `RDMA` for registration. Leave the initiator IOVA mode unset for SPDK selection or explicitly choose `pa` (physical) or `va` (virtual) as supported by the host. |
+| `MC_NOF_HEARTBEAT_ENABLED`, `MC_NOF_HEARTBEAT_SRC_IP` | Master probes are enabled by default. Optionally bind probes to a numeric source IP that can reach the listeners. Include idle probe reads in the baseline. |
+| `--nof_heartbeat_interval_sec`, `--nof_heartbeat_probe_timeout_ms`, `--nof_heartbeat_failures_threshold` | Master defaults to a `10` second probe interval, `1000` ms timeout, and `3` consecutive failures before unmounting the segment. |
+| `--nof_eviction_high_watermark_ratio`, `--nof_eviction_ratio` | Master defaults to a NoF eviction threshold of `0.90` and an eviction ratio of `0.05`. |
+| `MC_SPDK_NOF_ADMIN_POLL_INTERVAL_MS`, `MC_SPDK_NOF_NAMESPACE_REFRESH_TIMEOUT_MS`, `MC_SPDK_NOF_NAMESPACE_REFRESH_POLL_INTERVAL_MS` | SPDK initiator admin polling interval, namespace refresh timeout, and refresh polling interval. Defaults are `100`, `1000`, and `10` ms respectively. |
+| `MC_NVME_NUM_IO_QUEUES`, `MC_NVME_IO_QUEUE_SIZE`, `MC_NVME_IO_QUEUE_REQUESTS`, `MC_NVME_ADMIN_QUEUE_SIZE` | Optional controller overrides for I/O queue count, depth, requests per queue, and admin queue size. Leave unset to retain SPDK settings. |
+| `MC_NVME_TRANSPORT_ACK_TIMEOUT`, `MC_NVME_FABRICS_CONNECT_TIMEOUT_US` | Optional transport ACK timeout code and fabric connection timeout. Only the connection timeout uses microseconds. |
+| `MC_NVME_HEADER_DIGEST`, `MC_NVME_DATA_DIGEST` | Optional NVMe/TCP header and data digest switches. Leave unset for RDMA. |
+
+#### Build and container settings
+
+| Parameter | Setting and effect |
+| --- | --- |
+| `IMAGE`, `NAME`, `--with-rdma`, `--max-lcores` | `IMAGE` and `NAME` select the inference image and container. Build SPDK with RDMA and a logical core limit (`384`) covering the selected core IDs. |
+| `SPDK_ROOT_DIR`, `USE_NOF`, `USE_TENT` | Point CMake to `/workspace/spdk` in the inference container. Enable the NoF backend and disable TENT to build the classic RDMA path. |
+| `USE_ASCEND_NDR`, `USE_SPDK_NPU_UB`, `USE_ASCEND_DIRECT` | Set all three to `ON` for the parameter-plane build. They enable direct NPU reads, SPDK UB registration, and Ascend Direct for PD, respectively. Set all three to `OFF` for the data plane. |
+| `USE_ASCEND_STAGING`, `EXPECTED_PLANE` | Build staging only for the data plane. Set `EXPECTED_PLANE` to `data_staging` or `parameter_direct` for the capability check. It selects the assertion only. |
+| `CMAKE_BUILD_TYPE`, `BUILD_UNIT_TESTS`, `BUILD_BENCHMARK` | Use `Release` and omit the test and benchmark binaries in these container builds. |
+| `NO_CUDA_EXT`, `SOC_VERSION` | `NO_CUDA_EXT=1` skips LMCache's CUDA extensions. `SOC_VERSION` overrides automatic SoC detection for Ascend builds. |
+
+#### vLLM, Ascend runtime, and PD handoff
+
+| Parameter | Setting and effect |
+| --- | --- |
+| `MODEL_PATH`, `CONF_DIR`, `LOG_DIR` | Set paths to the model, generated configuration files, and per-scenario logs inside the container. |
+| `ASCEND_RT_VISIBLE_DEVICES`, `PYTHONHASHSEED` | Expose NPUs `0` through `7` in the listed order. Keep the Python hash seed at `0` across workers and restarts for key reuse. |
+| `HCCL_OP_EXPANSION_MODE`, `HCCL_BUFFSIZE` | Select `AIV` for HCCL collective execution and set the communication buffer size to `400` MB. |
+| `PYTORCH_NPU_ALLOC_CONF`, `TASK_QUEUE_ENABLE` | `expandable_segments:False` disables expandable NPU allocation segments. `1` enables the NPU task queue. |
+| `VLLM_ASCEND_ENABLE_FLASHCOMM1`, `VLLM_ASCEND_ENABLE_PREFETCH_MLP` | The launch examples request FlashComm1 and MLP prefetch with `1`. Support depends on the installed vLLM Ascend version and model. |
+| `ASCEND_LOCAL_COMM_RES`, `ASCEND_GLOBAL_RESOURCE_CONFIG` | PD uses local communication resource version `1.3`. Clear inherited global resource configuration on P and D. The Store uses its own RDMA route. |
+| `--host`, `--port`, `--api-server-count`, `--served-model-name` | Bind one API server on all interfaces. Serve `glm` on `8000` for scenarios 1–3 or on `8101` (P) and `8201` (D) for scenario 4. |
+| `--data-parallel-size`, `--tensor-parallel-size`, `--enable-expert-parallel` | Run one DP replica with eight TP ranks and expert parallelism. Keep layouts consistent for reuse. |
+| `--max-model-len`, `--max-num-batched-tokens`, `--max-num-seqs` | Limit the sequence length to `200000` tokens, the scheduling budget to `16384` tokens per iteration, and the sequence count to `20` per iteration. |
+| `--gpu-memory-utilization`, `--enforce-eager`, `--trust-remote-code` | Budget `0.9` of device memory for the model executor and use eager execution. Only allow custom model code from a trusted source. |
+| `--quantization`, `--kv-cache-dtype`, `--attention_config.indexer_kv_dtype` | Use Ascend quantization and `fp8` for both KV cache and indexer KV. Match the model and the cache used during the write. |
+| `--enable-auto-tool-choice`, `--tool-call-parser`, `--reasoning-parser` | Enable automatic tool selection and use `glm47` to parse tool calls and reasoning for the example model. |
+| `--additional-config` | `enable_flashcomm1` enables FlashComm1, `enable_cpu_binding` binds CPU cores, `multistream_overlap_shared_expert` overlaps shared expert execution, and `enable_dsa_cp` enables DSA context parallelism. |
+| `--no-enable-prefix-caching`, `--enable-prefix-caching` | Disable vLLM's internal prefix cache in scenarios 1–3 to isolate external hits. Scenario 4 enables it. Restart P for the cold-read test. |
+| `--kv-transfer-config`, `kv_connector`, `kv_connector_module_path` | Pass the connector JSON. Load `LMCacheAscendConnector` from the specified Python module for LMCache. For PD, `MultiConnector` combines it with `MooncakeConnectorV1`. |
+| `kv_role` | Use `kv_both` for normal single-instance reads and writes, `kv_consumer` for single-instance cold reads and D, and `kv_producer` for P, including its cold restart. |
+| `kv_connector_extra_config`, `connectors`, `kv_port`, `use_ascend_direct` | List both PD connectors. Set `use_ascend_direct: true` on `MooncakeConnectorV1` for UB handoff. Use base KV ports `28000` on P and `28100` on D. |
+| `prefill`, `decode`, `dp_size`, `tp_size` | Describe both endpoints in each connector configuration. Match `dp_size: 1` and `tp_size: 8` to the corresponding vLLM instances. |
+| `--prefiller-hosts`, `--prefiller-ports`, `--decoder-hosts`, `--decoder-ports` | Point the proxy to `P_IP` and `D_IP` and their HTTP ports. Clients use the proxy's port `8000`. |
+| `API`, `CASE_ID`, `SNAPSHOT` | Set the client endpoint, unique prefix for each new cold write, and counter snapshot name. Preserve the request and `CASE_ID` for replay. |
+
+#### Optional transport settings for PD handoff
+
+Scenario 4 uses the Ascend Direct defaults for these settings. Check these environment variables on both nodes when troubleshooting P-to-D transfers.
+
+| Parameter | Setting and effect |
+| --- | --- |
+| `ASCEND_BASE_PORT`, `ASCEND_THREAD_POOL_SIZE` | Optional Ascend Direct base port and dispatcher thread count. The connector's `kv_port` and the NoF listener have separate port settings. |
+| `ASCEND_CONNECT_TIMEOUT`, `ASCEND_TRANSFER_TIMEOUT`, `MC_TRANSFER_TIMEOUT` | Ascend Direct connection and transfer timeouts each default to `10000` ms. If setting the outer Python transfer timeout in seconds, allow for retries. |
+| `ASCEND_AUTO_CONNECT`, `ASCEND_USE_SHORT_CONNECTION` | Set to `1` to request automatic connection establishment or short-lived connections, respectively. Both default to off. |
+| `ASCEND_USE_ASYNC_TRANSFER`, `ASCEND_BUFFER_POOL` | Setting the first variable to any value, including `0`, enables asynchronous transfers. Unset it to disable them. Async transfers cannot use the ADXL buffer pool. Leave the pool unset or use `0:0` to disable it. |
+| `ASCEND_RDMA_TC`, `ASCEND_RDMA_SL` | ADXL RDMA traffic class and service level fall back to `HCCL_RDMA_TC` and `HCCL_RDMA_SL`. These settings do not select the NoF NIC. |
+| `ASCEND_ENABLE_USE_FABRIC_MEM` | Controls fabric memory for supported Ascend transports. Leave unset for this example. The patched RDMA Store uses the routes in `MOONCAKE_CONFIG_PATH`. |
+
 ## Maintenance
 
 To switch scenarios, stop the client benchmark and wait for asynchronous cache saves to finish. Then stop the current vLLM instance or PD proxy. Select the container, routing JSON, and LMCache YAML for the next scenario. Keep the Master and SPDK targets for the data you plan to replay running until cold-read verification completes.
+
+## Security Management
+
+The open-source community provides and maintains the secure build scripts used by this project. The community is responsible for the scripts' implementation, build rules, updates, and ongoing maintenance.
+
+When building the software, we recommend enabling hardening options that support stack protection, address space layout randomization (ASLR), read-only relocations (RELRO), and non-executable memory (NX) to reduce the risk of buffer overflows and code injection. The default build scripts are intended for basic validation only. They do not guarantee compliance with security requirements in every deployment.
 
 ## Troubleshooting
 

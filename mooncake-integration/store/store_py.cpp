@@ -2363,6 +2363,13 @@ PYBIND11_MODULE(_store, m) {
     py::class_<MooncakeDistributedNoFRegisterPyWrapper>(
         m, "MooncakeDistributedNoFRegister")
         .def(py::init<>())
+        .def_static("resolve_host_id", &NoFRegisterClient::resolve_host_id)
+        .def_static(
+            "get_host_racks",
+            [](const std::string &master) {
+                return NoFRegisterClient().get_host_racks(master);
+            },
+            py::call_guard<py::gil_scoped_release>())
         .def(
             "real_register",
             [](MooncakeDistributedNoFRegisterPyWrapper &self,

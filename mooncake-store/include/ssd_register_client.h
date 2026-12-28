@@ -4,6 +4,8 @@
 #include "master_client.h"
 #include "types.h"
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace mooncake {
 #define OPERATION_OK 0
@@ -13,6 +15,11 @@ class NoFRegisterClient {
    public:
     NoFRegisterClient();
     ~NoFRegisterClient();
+
+    static std::string resolve_host_id(const std::string &traddr,
+                                       const std::string &host_id);
+    std::vector<std::pair<std::string, std::string>> get_host_racks(
+        const std::string &master_server_addr);
 
     int set_register(const std::string &nqn, size_t nsid,
                      const std::string &traddr, size_t trsvcid, uintptr_t base,

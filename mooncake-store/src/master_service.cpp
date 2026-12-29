@@ -12698,6 +12698,20 @@ void MasterService::TryMountAddedNoFNamespaces(
     }
 
     const auto& template_snapshot = ctrlr_segments.front();
+    // Notices carry no topology. Only inherit an unambiguous placement.
+    const auto& source = template_snapshot.segment;
+    if (enable_nof_pt_allocation_ &&
+        (source.host_id.empty() ||
+         std::any_of(ctrlr_segments.begin(), ctrlr_segments.end(),
+                     [&](const auto& item) {
+                         return item.segment.host_id != source.host_id ||
+                                item.segment.rack_id != source.rack_id;
+                     }))) {
+        LOG(INFO) << "ctrlr_key=" << ctrlr_key
+                  << ", action=nof_namespace_auto_mount_skipped"
+                  << ", reason=ambiguous_controller_topology";
+        return;
+    }
     std::vector<uint32_t> active_nsids =
         MasterNofInitiator()->GetActiveNamespaces(
             template_snapshot.segment.te_endpoint);

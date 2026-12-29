@@ -920,6 +920,22 @@ ErrorCode ScopedNoFSegmentAccess::MountSegment(
         return ErrorCode::INVALID_PARAMS;
     }
 
+    // Validate before either idempotent return, under the insertion lock.
+    if (!segment.host_id.empty() && !segment.rack_id.empty()) {
+        for (const auto& item : nof_segment_manager_->mounted_segments_) {
+            const auto& existing = item.second.segment;
+            if (existing.host_id == segment.host_id &&
+                !existing.rack_id.empty() &&
+                existing.rack_id != segment.rack_id) {
+                LOG(ERROR) << "Rejecting NoF segment registration for host_id="
+                           << segment.host_id
+                           << ", existing_rack_id=" << existing.rack_id
+                           << ", requested_rack_id=" << segment.rack_id
+                           << ", segment_name=" << segment.name;
+                return ErrorCode::INVALID_PARAMS;
+            }
+        }
+    }
     auto exist_segment_it =
         nof_segment_manager_->mounted_segments_.find(segment.id);
     if (exist_segment_it != nof_segment_manager_->mounted_segments_.end()) {

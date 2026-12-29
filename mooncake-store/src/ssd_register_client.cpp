@@ -2,6 +2,7 @@
 
 #include "config/client_host_identity_config.h"
 #include "config/nof_register_config.h"
+#include <stdexcept>
 
 namespace mooncake {
 
@@ -9,6 +10,31 @@ NoFRegisterClient::NoFRegisterClient()
     : master_client_(generate_uuid(), nullptr) {}
 
 NoFRegisterClient::~NoFRegisterClient() = default;
+
+std::string NoFRegisterClient::resolve_host_id(const std::string &traddr,
+                                               const std::string &host_id) {
+    return host_id.empty()
+               ? ClientHostIdentityConfig::FromEnvironment(traddr).host_id
+               : host_id;
+}
+
+std::vector<std::pair<std::string, std::string>>
+NoFRegisterClient::get_host_racks(const std::string &master_server_addr) {
+    if (master_client_.Connect(master_server_addr) != ErrorCode::OK) {
+        throw std::runtime_error(
+            "Cannot connect to Master for NoF topology check");
+    }
+    auto segments = master_client_.GetAllNoFSegments();
+    if (!segments) {
+        throw std::runtime_error("GetAllNoFSegments failed: " +
+                                 toString(segments.error()));
+    }
+    std::vector<std::pair<std::string, std::string>> result;
+    for (const auto &segment : *segments) {
+        result.emplace_back(segment.host_id, segment.rack_id);
+    }
+    return result;
+}
 
 int NoFRegisterClient::set_register(const std::string &nqn, size_t nsid,
                                     const std::string &traddr, size_t trsvcid,
@@ -40,11 +66,7 @@ int NoFRegisterClient::set_register(const std::string &nqn, size_t nsid,
     segment.id = generate_uuid();
     segment.name = te_endpoint;
     segment.te_endpoint = te_endpoint;
-    // Prefer the configured host ID; otherwise use the transport address.
-    segment.host_id =
-        host_id.empty()
-            ? ClientHostIdentityConfig::FromEnvironment(traddr).host_id
-            : host_id;
+    segment.host_id = resolve_host_id(traddr, host_id);
     if (segment.host_id.empty()) {
         LOG(WARNING)
             << "NoF traddr cannot be resolved to a host_id; segment will "

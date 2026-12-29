@@ -767,7 +767,8 @@ class MooncakeNoFRegister:
 
         self.config_list = unique_configs
 
-    def _parse_spdk_target_info(self, target_info: str) -> Dict[str, str]:
+    @staticmethod
+    def _parse_spdk_target_info(target_info: str) -> Dict[str, str]:
         """
         Parse spdk target info string like "ip:192.168.65.56 path:/home"
         """

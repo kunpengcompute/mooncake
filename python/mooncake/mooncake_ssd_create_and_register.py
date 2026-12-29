@@ -154,6 +154,31 @@ def _register_cli_config(args):
     return cli_config
 
 
+def _check_topology(args):
+    from mooncake.store import MooncakeDistributedNoFRegister as Register
+
+    config = _register_cli_config(args)
+    racks = {}
+    for target_info in args.spdk_target_info:
+        target = MooncakeNoFRegister._parse_spdk_target_info(target_info)
+        rack = config.get("rack_id", target.get("rack_id", ""))
+        if not rack:
+            continue
+        host = Register.resolve_host_id(
+            config.get("traddr", target["ip"]),
+            config.get("host_id", target.get("host_id", "")),
+        )
+        if host and racks.setdefault(host, rack) != rack:
+            raise ValueError(f"Conflicting racks for {host}: {racks[host]} and {rack}")
+
+    if racks:
+        for host, rack in Register.get_host_racks(config["master_server_address"]):
+            if rack and host in racks and racks[host] != rack:
+                raise ValueError(
+                    f"Host {host} already belongs to rack {rack}, requested {racks[host]}"
+                )
+
+
 def main():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
@@ -165,6 +190,18 @@ def main():
         sys.exit(1)
 
     if not args.skip_create:
+        if not args.skip_register and not args.dry_run:
+            try:
+                _check_topology(args)
+            except (
+                RuntimeError,
+                ValueError,
+                KeyError,
+                ImportError,
+                AttributeError,
+            ) as e:
+                logging.error("NoF topology check failed before SPDK creation: %s", e)
+                sys.exit(1)
         if not _run_phase(
             "Create SPDK target",
             args.dry_run,
